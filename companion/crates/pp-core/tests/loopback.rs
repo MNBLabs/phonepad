@@ -7,12 +7,13 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use pp_core::server::{Core, PairOutcome, DROP_AFTER, MAX_PAIRING_ATTEMPTS, NEUTRAL_AFTER};
+use pp_core::server::{
+    Command, Core, PairOutcome, DROP_AFTER, MAX_PAIRING_ATTEMPTS, NEUTRAL_AFTER,
+};
 use pp_protocol::crypto::{
     client_commitment, ct_eq32, random_bytes, server_commitment, PairingKeys, PairingSecrets,
 };
@@ -268,7 +269,7 @@ impl FakePhone {
 
     fn open_session(&mut self, to: SocketAddr) -> SessionStatus {
         let token = self.token.expect("must pair before opening a session");
-        let client_nonce = [0x5c; 16];
+        let client_nonce = random_bytes::<16>();
         let req = SessionReq {
             device_id: self.device_id,
             client_nonce,
@@ -276,9 +277,17 @@ impl FakePhone {
         let mut out = [0u8; SESSION_REQ_LEN];
         encode_session_req(&req, &token, &mut out);
 
-        let raw = self
-            .round_trip(to, &out, msg::SESSION_RESP)
+        // Asked again if nothing comes back, as the app does. Datagrams do get
+        // lost, on loopback too when the machine is busy.
+        self.sock
+            .set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        let raw = (0..5)
+            .find_map(|_| self.round_trip(to, &out, msg::SESSION_RESP))
             .expect("no session reply");
+        self.sock
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
         let resp = decode_session_resp(&raw, &token).expect("malformed session reply");
         if resp.status == SessionStatus::Ok {
             self.session_id = resp.session_id;
@@ -580,7 +589,446 @@ fn shutdown_stops_the_threads() {
     let shared = h.core().shared.clone();
     drop(h); // triggers Core::shutdown
     assert!(!shared.is_running());
-    assert!(!shared.stats.gauges.connected.load(Relaxed));
+    assert!(!shared.stats.snapshot().connected);
+}
+
+// --- two players ---------------------------------------------------------------
+
+/// Pair a phone against an open core, opening the pairing window if needed.
+fn paired(h: &Harness, id: u8) -> FakePhone {
+    {
+        let mut p = h.core().shared.pairing.lock().unwrap();
+        if !p.active {
+            p.begin();
+        }
+    }
+    let mut phone = FakePhone::new([id; 16]);
+    assert_eq!(phone.pair(h.discovery, &h.pairing_code()), PairStatus::Ok);
+    phone
+}
+
+fn state_of(h: &Harness, player: usize) -> ControllerState {
+    h.core().shared.player(player).state
+}
+
+#[test]
+fn two_phones_drive_two_pads() {
+    let h = Harness::start();
+    let mut one = paired(&h, 0x21);
+    let mut two = paired(&h, 0x22);
+    assert_eq!(one.open_session(h.input), SessionStatus::Ok);
+    assert_eq!(two.open_session(h.input), SessionStatus::Ok);
+
+    h.wait_for(
+        "each pad to follow its own phone",
+        Duration::from_secs(2),
+        || {
+            one.send_input(h.input, pressed(buttons::A));
+            two.send_input(h.input, pressed(buttons::B));
+            state_of(&h, 0).buttons == buttons::A && state_of(&h, 1).buttons == buttons::B
+        },
+    );
+    assert_eq!(h.core().shared.stats.snapshot().total_rejected(), 0);
+}
+
+#[test]
+fn a_phone_that_dies_releases_its_own_controls_and_nobody_elses() {
+    let h = Harness::start();
+    let mut alive = paired(&h, 0x23);
+    let mut dying = paired(&h, 0x24);
+    alive.open_session(h.input);
+    dying.open_session(h.input);
+
+    h.wait_for("both to be held", Duration::from_secs(2), || {
+        alive.send_input(h.input, pressed(buttons::RB));
+        dying.send_input(h.input, pressed(buttons::A));
+        !state_of(&h, 0).is_neutral() && !state_of(&h, 1).is_neutral()
+    });
+
+    // Player 2 vanishes with A held. Player 1 keeps sending throughout, which
+    // is the case where a watchdog that only ran on idle sockets would miss it.
+    let died = Instant::now();
+    let mut released_after = None;
+    while died.elapsed() < DROP_AFTER + Duration::from_millis(500) {
+        alive.send_input(h.input, pressed(buttons::RB));
+        std::thread::sleep(Duration::from_millis(4));
+        if released_after.is_none() && state_of(&h, 1).is_neutral() {
+            released_after = Some(died.elapsed());
+        }
+        assert_eq!(
+            state_of(&h, 0).buttons,
+            buttons::RB,
+            "player 1 must not notice player 2 dying"
+        );
+        assert!(!h.core().shared.stats.snapshot_of(0).neutralised);
+    }
+    let took = released_after.expect("player 2's controls were never released");
+    assert!(
+        took < NEUTRAL_AFTER + Duration::from_millis(150),
+        "released after {took:?}"
+    );
+    assert!(!h.core().shared.player(1).connected);
+    assert!(h.core().shared.player(0).connected);
+}
+
+#[test]
+fn a_third_phone_is_told_the_pc_is_busy() {
+    let h = Harness::start();
+    let mut one = paired(&h, 0x25);
+    let mut two = paired(&h, 0x26);
+    let mut three = paired(&h, 0x27);
+    assert_eq!(one.open_session(h.input), SessionStatus::Ok);
+    assert_eq!(two.open_session(h.input), SessionStatus::Ok);
+    assert_eq!(three.open_session(h.input), SessionStatus::ServerBusy);
+
+    // And neither player was disturbed by the attempt.
+    assert!(h.core().shared.player(0).connected);
+    assert!(h.core().shared.player(1).connected);
+}
+
+#[test]
+fn a_phone_replaces_only_its_own_session_and_keeps_its_place() {
+    let h = Harness::start();
+    let mut one = paired(&h, 0x28);
+    let mut two = paired(&h, 0x29);
+    one.open_session(h.input);
+    two.open_session(h.input);
+
+    // Player 1 reconnects while player 2 plays on.
+    assert_eq!(one.open_session(h.input), SessionStatus::Ok);
+    h.wait_for("both to still be in place", Duration::from_secs(2), || {
+        one.send_input(h.input, pressed(buttons::X));
+        two.send_input(h.input, pressed(buttons::Y));
+        state_of(&h, 0).buttons == buttons::X && state_of(&h, 1).buttons == buttons::Y
+    });
+
+    // Both leave, and player 2 comes back first. It still gets its own pad: a
+    // game that knows it as player 2 must not find it driving player 1.
+    for phone in [&one, &two] {
+        let mut bye = [0u8; BYE_LEN];
+        encode_bye(phone.session_id, &phone.session_key, &mut bye);
+        phone.sock.send_to(&bye, h.input).unwrap();
+    }
+    // A lost goodbye is what the watchdog is for, so allow for one.
+    h.wait_for("both to leave", DROP_AFTER + Duration::from_secs(1), || {
+        !h.core().shared.stats.snapshot().connected
+    });
+    assert_eq!(two.open_session(h.input), SessionStatus::Ok);
+    assert!(h.core().shared.player(1).connected);
+    assert!(!h.core().shared.player(0).connected);
+}
+
+#[test]
+fn asking_twice_gets_the_same_session_not_a_second_one() {
+    let h = Harness::start();
+    let phone = paired(&h, 0x2C);
+    let token = phone.token.unwrap();
+    let ask = |nonce: [u8; 16]| {
+        let mut out = [0u8; SESSION_REQ_LEN];
+        let req = SessionReq {
+            device_id: phone.device_id,
+            client_nonce: nonce,
+        };
+        encode_session_req(&req, &token, &mut out);
+        let raw = (0..5)
+            .find_map(|_| phone.round_trip(h.input, &out, msg::SESSION_RESP))
+            .expect("no session reply");
+        decode_session_resp(&raw, &token).unwrap()
+    };
+    let first = ask([1; 16]);
+    let again = ask([1; 16]);
+    assert_eq!(first.session_id, again.session_id);
+    assert_eq!(first.server_nonce, again.server_nonce);
+    assert_eq!(h.core().shared.stats.snapshot().sessions_started, 1);
+
+    // A new request is a new session, as ever.
+    assert_ne!(ask([2; 16]).session_id, first.session_id);
+}
+
+#[test]
+fn a_session_cannot_be_driven_with_the_other_players_key() {
+    let h = Harness::start();
+    let mut one = paired(&h, 0x2A);
+    let mut two = paired(&h, 0x2B);
+    one.open_session(h.input);
+    two.open_session(h.input);
+
+    // Player 2 is trusted, but only as player 2.
+    two.session_id = one.session_id;
+    two.send_input(h.input, pressed(buttons::START));
+    h.wait_for("the forgery to be counted", Duration::from_secs(1), || {
+        h.core().shared.stats.snapshot().rejected_mac >= 1
+    });
+    assert!(state_of(&h, 0).is_neutral());
+}
+
+// --- layouts --------------------------------------------------------------------
+
+fn library_document(controls: usize) -> Vec<u8> {
+    let control = r#"{"id":"c","type":"button","x":0.5,"y":0.5,"mapping":{"buttons":4096}}"#;
+    format!(
+        r#"{{"op":"library","active":"one","width":915,"height":412,"revision":1,
+            "layouts":[{{"id":"one","name":"One","landscape":[{}],"portrait":[]}}]}}"#,
+        vec![control; controls].join(",")
+    )
+    .into_bytes()
+}
+
+impl FakePhone {
+    /// Send a whole document the way the app does, while input keeps flowing.
+    ///
+    /// Returns the longest this phone itself went between inputs. The suite
+    /// runs in parallel with CPU-bound pairing tests, so a gap may be the
+    /// machine's doing, and the caller has to be able to tell that apart from
+    /// the PC having stalled.
+    fn send_document(&mut self, to: SocketAddr, id: u32, doc: Vec<u8>) -> Duration {
+        let start = Instant::now();
+        let mut last_input = start;
+        let mut longest_gap = Duration::ZERO;
+        let mut out = transfer::Outgoing::new(id, doc, 0).unwrap();
+        self.sock
+            .set_read_timeout(Some(Duration::from_millis(2)))
+            .unwrap();
+        let mut buf = [0u8; 1500];
+        while !out.is_done() {
+            assert!(!out.has_failed(), "the PC never acknowledged");
+            let now = start.elapsed().as_millis() as u64;
+            for index in out.poll(now) {
+                let part = encode_layout_part(
+                    &LayoutPart {
+                        from_pc: false,
+                        session_id: self.session_id,
+                        transfer_id: id,
+                        index,
+                        count: out.count(),
+                        payload: out.part(index),
+                    },
+                    &self.session_key,
+                );
+                self.sock.send_to(&part, to).unwrap();
+            }
+            longest_gap = longest_gap.max(last_input.elapsed());
+            self.send_input(to, pressed(buttons::A));
+            last_input = Instant::now();
+            while let Ok((n, _)) = self.sock.recv_from(&mut buf) {
+                if let Ok(a) = decode_layout_ack(&buf[..n], &self.session_key) {
+                    assert!(a.from_pc);
+                    out.on_ack(
+                        a.transfer_id,
+                        a.next,
+                        a.beyond,
+                        start.elapsed().as_millis() as u64,
+                    );
+                }
+            }
+        }
+        longest_gap.max(last_input.elapsed())
+    }
+
+    /// Collect one document from the PC, acknowledging it as the app does.
+    fn receive_document(&mut self, to: SocketAddr) -> Vec<u8> {
+        let mut inc = transfer::Incoming::default();
+        let mut buf = [0u8; 1500];
+        self.sock
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            self.send_input(to, pressed(buttons::A));
+            let Ok((n, _)) = self.sock.recv_from(&mut buf) else {
+                continue;
+            };
+            let Ok(p) = decode_layout_part(&buf[..n], &self.session_key) else {
+                continue;
+            };
+            assert!(p.from_pc);
+            let (next, beyond, doc) = match inc.on_part(p.transfer_id, p.index, p.count, p.payload)
+            {
+                transfer::Received::Ignored => continue,
+                transfer::Received::Ack(n, b) => (n, b, None),
+                transfer::Received::Complete(n, d) => (n, 0, Some(d)),
+            };
+            let ack = encode_layout_ack(
+                &LayoutAck {
+                    from_pc: false,
+                    session_id: self.session_id,
+                    transfer_id: p.transfer_id,
+                    next,
+                    beyond,
+                },
+                &self.session_key,
+            );
+            self.sock.send_to(&ack, to).unwrap();
+            if let Some(d) = doc {
+                return d;
+            }
+        }
+        panic!("no document arrived from the PC");
+    }
+}
+
+#[test]
+fn a_phones_layouts_reach_the_window_without_disturbing_input() {
+    let h = Harness::start();
+    let mut phone = paired(&h, 0x31);
+    phone.open_session(h.input);
+    let gap = phone.send_document(h.input, 1, library_document(60));
+    let during = h.core().shared.stats.snapshot();
+
+    h.wait_for("the library", Duration::from_secs(1), || {
+        h.core().shared.libraries.lock().unwrap()[0].is_some()
+    });
+    let lib = h.core().shared.libraries.lock().unwrap()[0]
+        .clone()
+        .unwrap();
+    assert_eq!(lib.active_layout().landscape.len(), 60);
+
+    let sent = phone.seq as u64;
+    h.wait_for("every input to be accepted", Duration::from_secs(1), || {
+        h.core().shared.stats.snapshot().accepted == sent
+    });
+    assert_eq!(h.core().shared.stats.snapshot().total_rejected(), 0);
+    if gap < NEUTRAL_AFTER / 2 {
+        assert_eq!(during.neutralisations, 0, "the transfer stalled input");
+    }
+}
+
+#[test]
+fn only_the_newest_preview_is_sent_but_a_save_never_overtakes_or_vanishes() {
+    let h = Harness::start();
+    let mut phone = paired(&h, 0x32);
+    phone.open_session(h.input);
+
+    let send = |doc: &str, preview: bool| {
+        h.core().send(Command::SendLayout {
+            player: 0,
+            document: doc.as_bytes().to_vec(),
+            preview,
+        })
+    };
+    send("first", true);
+    std::thread::sleep(Duration::from_millis(60)); // now in flight
+    send("stale", true);
+    send("latest", true);
+    send("save", false);
+
+    let mut got = Vec::new();
+    let mut inc = transfer::Incoming::default();
+    let mut buf = [0u8; 1500];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    phone
+        .sock
+        .set_read_timeout(Some(Duration::from_millis(5)))
+        .unwrap();
+    while got.len() < 3 && Instant::now() < deadline {
+        phone.send_input(h.input, pressed(buttons::A));
+        let Ok((n, _)) = phone.sock.recv_from(&mut buf) else {
+            continue;
+        };
+        let Ok(p) = decode_layout_part(&buf[..n], &phone.session_key) else {
+            continue;
+        };
+        let (next, beyond) = match inc.on_part(p.transfer_id, p.index, p.count, p.payload) {
+            transfer::Received::Ignored => continue,
+            transfer::Received::Ack(n, b) => (n, b),
+            transfer::Received::Complete(n, d) => {
+                got.push(String::from_utf8(d).unwrap());
+                (n, 0)
+            }
+        };
+        let ack = LayoutAck {
+            from_pc: false,
+            session_id: phone.session_id,
+            transfer_id: p.transfer_id,
+            next,
+            beyond,
+        };
+        phone
+            .sock
+            .send_to(&encode_layout_ack(&ack, &phone.session_key), h.input)
+            .unwrap();
+    }
+    assert_eq!(got, ["first", "latest", "save"]);
+}
+
+#[test]
+fn a_layout_edit_reaches_the_right_phone() {
+    let h = Harness::start();
+    let mut one = paired(&h, 0x33);
+    let mut two = paired(&h, 0x34);
+    one.open_session(h.input);
+    two.open_session(h.input);
+    one.send_input(h.input, pressed(buttons::A));
+
+    let doc: Vec<u8> = (0..5_500).map(|i| (i % 251) as u8).collect();
+    h.core().send(Command::SendLayout {
+        player: 1,
+        document: doc.clone(),
+        preview: false,
+    });
+    assert_eq!(two.receive_document(h.input), doc);
+}
+
+#[test]
+fn forged_and_reflected_layout_parts_are_rejected() {
+    let h = Harness::start();
+    let mut phone = paired(&h, 0x35);
+    phone.open_session(h.input);
+    let doc = library_document(1);
+    let part = |from_pc: bool, key: &SessionKey| {
+        encode_layout_part(
+            &LayoutPart {
+                from_pc,
+                session_id: phone.session_id,
+                transfer_id: 1,
+                index: 0,
+                count: 1,
+                payload: &doc,
+            },
+            key,
+        )
+    };
+    phone.sock.send_to(&part(false, &[9; 32]), h.input).unwrap();
+    phone
+        .sock
+        .send_to(&part(true, &phone.session_key), h.input)
+        .unwrap();
+    // And one larger than anything PhonePad sends, which Windows reports as a
+    // receive error rather than as data.
+    phone.sock.send_to(&[0x50; 4000], h.input).unwrap();
+
+    h.wait_for("all three to be counted", Duration::from_secs(1), || {
+        let s = h.core().shared.stats.snapshot();
+        s.rejected_mac == 1 && s.rejected_field == 1 && s.rejected_malformed == 1
+    });
+    assert!(h.core().shared.libraries.lock().unwrap()[0].is_none());
+}
+
+#[test]
+fn the_rumble_test_buzzes_only_the_phone_it_was_aimed_at() {
+    let h = Harness::start();
+    let mut one = paired(&h, 0x36);
+    let mut two = paired(&h, 0x37);
+    one.open_session(h.input);
+    two.open_session(h.input);
+    h.core().send(Command::TestRumble(1));
+
+    let strongest = |phone: &mut FakePhone| {
+        let mut top = 0;
+        let mut buf = [0u8; 1500];
+        for _ in 0..12 {
+            phone.send_input(h.input, pressed(0));
+            if let Ok((n, _)) = phone.sock.recv_from(&mut buf) {
+                if let Ok(fb) = decode_feedback(&buf[..n], &phone.session_key) {
+                    assert_eq!(fb.features & FEATURE_LAYOUTS, FEATURE_LAYOUTS);
+                    top = top.max(fb.rumble_large);
+                }
+            }
+        }
+        top
+    };
+    assert_eq!(strongest(&mut two), 200);
+    assert_eq!(strongest(&mut one), 0);
 }
 
 // --- pairing security ----------------------------------------------------------

@@ -52,7 +52,51 @@
       "echoClientTimeMs": 555666,
       "rumbleLarge": 200, "rumbleSmall": 30,
       "acceptedPps": 250, "lossPermille": 7,
+      "player": 0, "features": 0,
       "bytes": "5001110004030201927a0800c81efa00070000005c6dfcb871821855"
+    },
+    {
+      "name": "feedback_player_two",
+      "type": "feedback",
+      "sessionKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "sessionId": 16909060,
+      "echoClientTimeMs": 555666,
+      "rumbleLarge": 200, "rumbleSmall": 30,
+      "acceptedPps": 250, "lossPermille": 7,
+      "player": 2, "features": 1,
+      "bytes": "5001110004030201927a0800c81efa0007000201dd23a3e239e9a65d"
+    },
+    {
+      "name": "layout_part_from_phone",
+      "type": "layoutPart",
+      "sessionKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "fromPc": false,
+      "sessionId": 16909060,
+      "transferId": 5,
+      "index": 2, "count": 3,
+      "payload": "7b226f70223a226c696272617279227d",
+      "bytes": "500114000403020105000000020003007b226f70223a226c696272617279227d9f174bd80f7d90b9"
+    },
+    {
+      "name": "layout_part_from_pc",
+      "type": "layoutPart",
+      "sessionKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "fromPc": true,
+      "sessionId": 16909060,
+      "transferId": 5,
+      "index": 2, "count": 3,
+      "payload": "7b226f70223a2270726576696577227d",
+      "bytes": "500114010403020105000000020003007b226f70223a2270726576696577227db2525a1281b3d479"
+    },
+    {
+      "name": "layout_ack",
+      "type": "layoutAck",
+      "sessionKey": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+      "fromPc": true,
+      "sessionId": 16909060,
+      "transferId": 5,
+      "next": 1, "beyond": 5,
+      "bytes": "50011501040302010500000001000500f2f70cbd4d2616a3"
     },
     {
       "name": "session_req",

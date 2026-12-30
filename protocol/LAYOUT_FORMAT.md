@@ -29,12 +29,13 @@ content is only worth having if installing it is safe without reading it first.
   "name": "Forza — wheel feel",
   "author": "someone",
   "notes": "Large left stick, heavy expo. Brake on the left trigger.",
+  "motion": { "mode": "steer", "steerRange": 45.0 },
   "landscape": [ /* controls */ ],
   "portrait":  [ /* controls */ ]
 }
 ```
 
-`id`, `author` and `notes` are optional. `landscape` and `portrait` are separate
+`id`, `author`, `notes` and `motion` are optional. `landscape` and `portrait` are separate
 arrangements of the same layout; the app switches between them when the phone
 rotates.
 
@@ -89,6 +90,22 @@ screen. Nothing here is in pixels, so nothing here is tied to one phone.
 | `floating` | bool | | origin follows the touch |
 | `drift` | bool | | origin follows past the ring |
 | `analogSlide` | bool | | analogue trigger rather than full press |
+
+### Motion
+
+Tilt steering or gyro aim, for this layout only. Added in 1.2; without it a layout does
+nothing when the phone moves. Older versions drop it and keep the rest.
+
+| Field | Type | Range | |
+|---|---|---|---|
+| `mode` | enum | `off` `steer` `aim` `steerAim` | `steer` drives the left stick, `aim` the right; `steerAim` steers until `aimWhen`, then aims instead (both at once if that is `always`) |
+| `steerRange` | float | 15–80 | degrees of tilt for full lock |
+| `aimWhen` | enum | `always` `leftBumper` `leftTrigger` `rightStick` | when aim listens |
+| `aimSensitivity` | float | 0.2–4.0 | |
+| `invertY` | bool | | aim only |
+
+Where "straight ahead" is belongs to the person holding the phone, so it is a setting of the
+app and is not in the file.
 
 ## Importing
 

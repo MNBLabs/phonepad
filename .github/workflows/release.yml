@@ -19,7 +19,26 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  companion-arm64:
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - name: Build companion
+        working-directory: companion
+        run: cargo build --release -p pp-companion --target aarch64-pc-windows-msvc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: companion-arm64
+          path: companion/target/aarch64-pc-windows-msvc/release/phonepad-companion.exe
+          if-no-files-found: error
+
   build:
+    needs: companion-arm64
     runs-on: windows-latest
     steps:
       - name: Check the tag exists
@@ -112,12 +131,18 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: companion-arm64
+          path: arm64
+
       - name: Stage artifacts
         shell: bash
         run: |
           mkdir -p out
           cp phone/build/app/outputs/flutter-apk/app-release.apk out/PhonePad-arm64.apk
           cp companion/target/release/phonepad-companion.exe out/PhonePad-Companion.exe
+          cp arm64/phonepad-companion.exe out/PhonePad-Companion-arm64.exe
           cd out && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@v2

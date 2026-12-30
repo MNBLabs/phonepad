@@ -9,6 +9,7 @@ import 'dart:math' as math;
 
 import '../core/protocol/packets.dart';
 import 'layout.dart';
+import 'motion.dart';
 
 ControlSpec _button(
   String id,
@@ -190,6 +191,81 @@ ControllerLayout racingLayout() {
   return l;
 }
 
+/// The phone is the wheel, so the thumbs are free for the pedals.
+///
+/// Throttle and brake are the biggest things on the screen, under each thumb,
+/// and long enough to be feathered. The left stick stays, small, because menus
+/// still need one. Portrait keeps the standard arrangement and steers too.
+ControllerLayout wheelLayout() {
+  final l = standardLayout().copyWith(id: 'builtin-wheel', name: 'Wheel')
+    ..motion = MotionSpec(mode: MotionMode.steer);
+  const places = <String, (double, double, double)>{
+    'lt': (0.13, 0.66, 0.42),
+    'rt': (0.87, 0.66, 0.42),
+    'lb': (0.13, 0.22, 0.10),
+    'rb': (0.87, 0.22, 0.10),
+    'lstick': (0.345, 0.74, 0.27),
+    'rstick': (0.655, 0.74, 0.27),
+    'dpad': (0.345, 0.30, 0.22),
+    'y': (0.655, 0.155, 0.10),
+    'x': (0.600, 0.30, 0.10),
+    'b': (0.710, 0.30, 0.10),
+    'a': (0.655, 0.445, 0.10),
+    'view': (0.445, 0.26, 0.062),
+    'menu': (0.555, 0.26, 0.062),
+    'guide': (0.5, 0.10, 0.062),
+    'ls': (0.468, 0.50, 0.062),
+    'rs': (0.532, 0.50, 0.062),
+  };
+  _arrange(l.landscape, places);
+  return l;
+}
+
+/// Move every control, by id, to an (x, y, size).
+void _arrange(
+  List<ControlSpec> controls,
+  Map<String, (double, double, double)> places,
+) {
+  for (final c in controls) {
+    final (x, y, size) = places[c.id]!;
+    c
+      ..x = x
+      ..y = y
+      ..size = size;
+  }
+}
+
+/// Drive and shoot with two thumbs. Tilt has the steering, so the left thumb
+/// rests on LB, which is what makes turning the phone aim, and the right on RT.
+/// Made for the game at phonepad.dynshift.com/play/, and for anything like it.
+ControllerLayout arcadeLayout() {
+  final l = standardLayout().copyWith(id: 'builtin-arcade', name: 'Arcade')
+    ..motion = MotionSpec(
+      mode: MotionMode.steerAim,
+      aimWhen: AimWhen.leftBumper,
+      aimSensitivity: 1.6,
+    );
+  _arrange(l.landscape, const {
+    'lb': (0.118, 0.72, 0.18),
+    'lt': (0.115, 0.34, 0.30),
+    'rt': (0.895, 0.62, 0.46),
+    'rb': (0.895, 0.20, 0.10),
+    'dpad': (0.30, 0.34, 0.26),
+    'lstick': (0.31, 0.78, 0.27),
+    'rstick': (0.50, 0.78, 0.28),
+    'y': (0.69, 0.40, 0.14),
+    'x': (0.625, 0.60, 0.14),
+    'b': (0.755, 0.60, 0.14),
+    'a': (0.69, 0.80, 0.14),
+    'view': (0.44, 0.27, 0.062),
+    'menu': (0.56, 0.27, 0.062),
+    'guide': (0.5, 0.10, 0.062),
+    'ls': (0.44, 0.48, 0.062),
+    'rs': (0.56, 0.48, 0.062),
+  });
+  return l;
+}
+
 /// Aiming is the opposite trade: a smaller, quicker right stick so a flick
 /// crosses the ring, with the curve kept mild so small corrections survive.
 ControllerLayout precisionLayout() {
@@ -227,6 +303,8 @@ ControllerLayout southpawLayout() {
 List<ControllerLayout> builtInLayouts() => [
       standardLayout(),
       racingLayout(),
+      wheelLayout(),
+      arcadeLayout(),
       precisionLayout(),
       southpawLayout(),
     ];

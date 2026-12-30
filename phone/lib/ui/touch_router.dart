@@ -10,6 +10,10 @@
 ///    the set of live pointers rather than incrementally toggled. That makes a
 ///    stuck button structurally impossible: if no finger is on A, the A bit
 ///    cannot be set, regardless of what sequence of events got us here.
+///
+/// Motion joins the same rebuild. Tilt is one more input the state is computed
+/// *from*, never something added to it, so when motion stops contributing the
+/// next rebuild simply does not have it.
 library;
 
 import 'dart:async';
@@ -19,6 +23,7 @@ import 'package:flutter/foundation.dart';
 
 import '../core/protocol/packets.dart';
 import '../model/layout.dart';
+import '../model/motion.dart';
 
 class _Pointer {
   final ControlGeometry geom;
@@ -85,6 +90,14 @@ class TouchRouter extends ChangeNotifier {
   final void Function(ControlSpec spec)? onLongPress;
 
   Timer? _longPressTimer;
+
+  /// Tilt steering and gyro aim. Fed by the motion driver, which clears it the
+  /// moment readings stop or the controller is not being played.
+  final MotionInput motion = MotionInput();
+
+  /// Whether the last rebuild had motion in it, for the packet's flag.
+  bool get motionContributing => _motionContributing;
+  bool _motionContributing = false;
 
   List<ControlGeometry> geometry = const [];
   final ControlVisuals visuals = ControlVisuals();
@@ -183,16 +196,66 @@ class TouchRouter extends ChangeNotifier {
     super.dispose();
   }
 
+  /// A new sensor reading. Rebuilds what is sent, and nothing else: no repaint,
+  /// because no control moved, and no extra packet, because readings arrive as
+  /// often as the unconditional repeat goes out.
+  void onMotion(MotionSample sample) {
+    motion.onSample(sample);
+    _rebuild();
+  }
+
+  /// Take motion out of the state now, and tell the PC now.
+  void clearMotion() {
+    motion.clear();
+    if (!_motionContributing) return;
+    _recompute();
+  }
+
   void _recompute() {
+    _rebuild();
+    onStateChanged?.call();
+    notifyListeners();
+  }
+
+  void _rebuild() {
     state.reset();
     visuals.clear();
 
     for (final p in _pointers.values) {
       _apply(p);
     }
+    _applyMotion();
+  }
 
-    onStateChanged?.call();
-    notifyListeners();
+  bool _holding(ControlType type, StickSide side) => _pointers.values.any((p) {
+        final m = p.geom.spec.mapping;
+        return p.geom.spec.type == type &&
+            (type == ControlType.stick ? m.stick : m.trigger) == side;
+      });
+
+  void _applyMotion() {
+    _motionContributing = motion.isActive;
+    if (!_motionContributing) return;
+
+    final aiming = switch (motion.spec.aimWhen) {
+      AimWhen.always => true,
+      AimWhen.leftTrigger => _holding(ControlType.trigger, StickSide.left),
+      AimWhen.leftBumper => state.buttons & Btn.lb != 0,
+      AimWhen.rightStick => _holding(ControlType.stick, StickSide.right),
+    };
+    final m = motion.output(
+      aiming: aiming,
+      leftHeld: state.lx != 0 || state.ly != 0,
+      rightHeld: state.rx != 0 || state.ry != 0,
+    );
+
+    final left = addSticks(StickValue(state.lx, state.ly), m.left);
+    final right = addSticks(StickValue(state.rx, state.ry), m.right);
+    state
+      ..lx = left.x
+      ..ly = left.y
+      ..rx = right.x
+      ..ry = right.y;
   }
 
   void _apply(_Pointer p) {

@@ -547,3 +547,14 @@ footer.site ul {
     font-size: 16px;
   }
 }
+
+/* A picture the width of its column. */
+.shot-wide {
+  margin: 2.4rem 0 0;
+}
+.shot-wide img {
+  width: 100%;
+  height: auto;
+  border-radius: var(--r-l);
+  display: block;
+}

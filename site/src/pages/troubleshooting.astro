@@ -21,6 +21,14 @@ const faq = [
     a: "Each code is good for one attempt: after a wrong one the PC shows a new code. The window closes after 120 seconds, on the first successful pairing, or after five attempts. Click 'Pair a phone' on the PC to open a fresh one.",
   },
   {
+    q: "Smart App Control blocked the companion",
+    a: "The companion is not code-signed yet, and Smart App Control does not run unsigned programs or offer a way to allow one. Turning it off may not be reversible without resetting Windows, so weigh that up first. A signed companion is being worked on.",
+  },
+  {
+    q: "Tilt steering pulls to one side",
+    a: "Hold the phone the way you play, then press and hold Tilt at the top of the controller. That is straight ahead from then on.",
+  },
+  {
     q: "The controls feel laggy",
     a: "Check the round trip on the phone's Diagnostics screen. Under 10 ms is normal. Higher usually means a congested 2.4 GHz network or a phone that has fallen back to a distant access point.",
   },
@@ -56,7 +64,7 @@ const schema = {
       <ol>
         <li>
           <strong>Is the companion running on the PC?</strong> It has to be
-          open. It is not a service and does not start with Windows.
+          open. It only starts with Windows if you ask it to, on its Home tab.
         </li>
         <li>
           <strong>Are both devices on the same network?</strong> Not the same
@@ -130,6 +138,53 @@ const schema = {
       </p>
 
       <AdSlot />
+
+      <h2 id="smart-app-control">Smart App Control blocked the companion</h2>
+      <p>
+        Some Windows 11 PCs have <strong>Smart App Control</strong> on. It only
+        runs programs it recognises or that carry a signature it trusts, and
+        unlike SmartScreen it has no "Run anyway". The PhonePad companion is
+        <strong>not signed yet</strong>, so it is blocked there, on Intel, AMD and
+        ARM PCs alike.
+      </p>
+      <p>
+        You can see whether it is on under <em>Windows Security → App &amp;
+        browser control → Smart App Control</em>. We do not suggest turning it off
+        just for PhonePad: depending on your version of Windows, it may not be
+        possible to turn it back on without resetting the PC.
+      </p>
+      <p>
+        A signed companion is the fix, and it is being worked on in
+        <a href={`${ISSUES}/7`} rel="noopener">issue #7</a>. Follow it to hear when
+        it is ready.
+      </p>
+
+      <h2>Is it the controller or the game?</h2>
+      <p>
+        The companion's <strong>Test</strong> tab answers that. If a control
+        lights up there and the line under the picture says Windows reports the
+        same to games, everything between the phone and the game works. You can
+        also <a href="/play/">play a game made for finding out</a>.
+      </p>
+
+      <h2>Tilt steering pulls to one side</h2>
+      <p>
+        Nobody holds a phone exactly level. Hold it the way you play, then press
+        and hold <strong>Tilt</strong> at the top of the controller until it
+        buzzes: that is straight ahead from then on. If steering is too quick or
+        too slow, change <em>Full lock</em> under <em>Motion</em> in the pause
+        menu.
+      </p>
+      <p>
+        In a menu, a tilted phone is a stick held to one side and will scroll by
+        itself. Tap <strong>Tilt</strong> to pause it.
+      </p>
+
+      <h2>Aim is greyed out</h2>
+      <p>
+        Aiming needs a gyroscope, which some phones do not have. Steering works
+        without one.
+      </p>
 
       <h2>"No controller driver"</h2>
       <p>

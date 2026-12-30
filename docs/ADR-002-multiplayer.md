@@ -1,6 +1,6 @@
 # ADR-002 — Several phones, several controllers
 
-**Status:** Accepted (deferred to 1.2) · **Date:** 2026-11-09
+**Status:** Implemented for two players in 1.2 · **Date:** 2026-11-09, updated 2026-12-30
 
 ## Context
 
@@ -47,6 +47,23 @@ strictest invariants.
    disconnect, instead of one "Phone" row.
 6. **Phone UI.** The controller shows its player number; nothing else changes.
 
+## What was built in 1.2, and where it differs
+
+- **Two players, not four.** Nothing in the code is specific to two: the limit is
+  `MAX_PLAYERS` in `server.rs`. Two is what could be tested. It goes to four, which is all
+  XInput has, once that has been played on real phones.
+- **A slot, not only a session, is the unit.** Each slot owns a pad, a watchdog and its
+  re-attach. A phone that returns gets the slot it had, so a game that knows it as player 2
+  still does.
+- **The second pad stays plugged in for a minute** after its phone goes, so a dropped
+  connection does not read as "controller disconnected". The first is never unplugged.
+- **Pads are plugged in on a thread of their own.** Waiting for Windows on the input thread
+  would have frozen player 1 each time player 2 arrived. This ADR had missed that.
+- **Re-attach from a phone re-plugs only its own pad.** Windows gives out the lowest free
+  slot, which is the one just freed, so nobody moves and the other player is not
+  interrupted. The companion's own button, and the cloud-game watcher, still do all of
+  them, in player order.
+
 ## Why not in 1.1
 
 - **It cannot be validated honestly yet.** Development and acceptance testing
@@ -63,7 +80,7 @@ strictest invariants.
 
 ## Decision
 
-Planned for **1.2**, built in this order: per-session watchdog with tests,
+Built for **1.2**, in this order: per-session watchdog with tests,
 session map and `serverBusy`, player number in `FEEDBACK`, re-attach and rumble
 per pad, then the two UIs. Prerequisite: a second Android phone in the test
 setup, and the acceptance checklist extended with two-player items before the

@@ -132,7 +132,63 @@ import { REPO } from "../consts";
         </table>
       </div>
 
+      <h2>Motion</h2>
+      <p>
+        Each layout can use the phone's sensors. The settings are in the pause
+        menu, the layout editor and the companion.
+      </p>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>Mode</th><th>What it does</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>Steer</td>
+              <td>
+                Tilting the phone like a wheel moves the left stick. Full lock is
+                45° unless you change it. It works upright or nearly flat,
+                whichever way round the phone is.
+              </td>
+            </tr>
+            <tr>
+              <td>Aim</td>
+              <td>
+                Turning the phone moves the right stick, on top of your thumb:
+                all the time, or only while you hold LB, LT or the stick.
+              </td>
+            </tr>
+            <tr>
+              <td>Both</td>
+              <td>
+                Tilt steers. Hold LB and the phone aims instead, until you let go.
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p>
+        Whatever stops the sensors, whether pausing, leaving the app, losing the
+        PC or a sensor that goes quiet for 100 ms, takes the tilt out of what is
+        sent. A tilted phone can never leave the wheel turned.
+      </p>
+
+      <h2>Two players</h2>
+      <p>
+        Two phones can be connected at once, each with its own virtual
+        controller. The 120 ms failsafe above is kept for each phone separately,
+        so one dropping out never touches the other. Windows has room for four
+        controllers; two is what has been tested.
+      </p>
+
       <h2>Layouts</h2>
+      <p>
+        The companion's <strong>Layouts</strong> tab shows the controller on the
+        connected phone and every layout on it. Changes appear on the phone as
+        you make them, and are kept when you press
+        <em>Save on the phone</em>. The layouts live on the phone; the PC only
+        edits them.
+      </p>
       <p>
         A layout stores a separate arrangement for landscape and portrait and
         switches when you rotate. Positions are fractions of the screen and sizes
@@ -140,7 +196,8 @@ import { REPO } from "../consts";
         on more than one phone.
       </p>
       <p>
-        Layouts can be exported and shared. The format is specified in
+        Export a layout from the companion as a <code>.phonepad</code> file, and
+        add one by choosing it or dropping it on the window. The format is specified in
         <a href={`${REPO}/blob/main/protocol/LAYOUT_FORMAT.md`} rel="noopener">
           LAYOUT_FORMAT.md</a
         >, and the rule it is built around is that a layout is

@@ -17,6 +17,7 @@ library;
 import 'dart:math' as math;
 
 import '../core/protocol/packets.dart';
+import 'motion.dart';
 
 /// Defaults for the touch stick response.
 ///
@@ -263,13 +264,17 @@ class ControllerLayout {
   List<ControlSpec> landscape;
   List<ControlSpec> portrait;
 
+  /// Tilt steering or gyro aim, for this layout only.
+  MotionSpec motion;
+
   ControllerLayout({
     required this.id,
     required this.name,
     required this.landscape,
     required this.portrait,
     this.builtIn = false,
-  });
+    MotionSpec? motion,
+  }) : motion = motion ?? MotionSpec();
 
   List<ControlSpec> forOrientation({required bool isLandscape}) =>
       isLandscape ? landscape : portrait;
@@ -281,12 +286,14 @@ class ControllerLayout {
         builtIn: builtIn ?? this.builtIn,
         landscape: landscape.map((c) => c.copy()).toList(),
         portrait: portrait.map((c) => c.copy()).toList(),
+        motion: motion.copy(),
       );
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'name': name,
         'builtIn': builtIn,
+        'motion': motion.toJson(),
         'landscape': landscape.map((c) => c.toJson()).toList(),
         'portrait': portrait.map((c) => c.toJson()).toList(),
       };
@@ -295,6 +302,7 @@ class ControllerLayout {
         id: j['id'] as String,
         name: j['name'] as String,
         builtIn: (j['builtIn'] as bool?) ?? false,
+        motion: MotionSpec.fromJson(j['motion']),
         landscape: ((j['landscape'] as List?) ?? const [])
             .cast<Map<String, dynamic>>()
             .map(ControlSpec.fromJson)

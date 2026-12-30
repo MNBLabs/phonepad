@@ -49,7 +49,11 @@ Everything else is built from the periwinkle stop and neutrals tinted with it.
 Two grounds. **Paper** is for surfaces you set things up on: the website, first
 run, home, settings, the editor, the companion window. **Night** is for the
 surface you play on: the controller and its pause menu, drawn over somebody's
-game, on an OLED, in a dim room. The transition from one to the other is the
+game, on an OLED, in a dim room. A picture of the phone is night too, wherever it
+appears: in the companion's Layouts and Test tabs the window stays paper and only
+the phone in it is dark. The game at `/play/` is night as well, in shades mixed
+between it and the periwinkle, with good, warn and bad doing their usual jobs. The
+gradient appears there once, on the mark, as the signal on the horizon. The transition from one to the other is the
 moment the phone becomes a controller, and it is meant to be felt.
 
 ### Paper

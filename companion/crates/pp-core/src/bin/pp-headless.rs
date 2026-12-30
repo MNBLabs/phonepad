@@ -7,7 +7,7 @@
 
 use std::time::{Duration, Instant};
 
-use pp_core::server::{Command, Core};
+use pp_core::server::{Command, Core, MAX_PLAYERS};
 
 /// Parse `--flag <value>` from the command line.
 fn arg_value(flag: &str) -> Option<String> {
@@ -83,7 +83,11 @@ fn main() {
             printed_total = total;
         }
 
-        let st = shared.status_snapshot();
+        let names: Vec<String> = (0..MAX_PLAYERS)
+            .map(|i| shared.player(i))
+            .filter(|p| p.connected)
+            .map(|p| p.name)
+            .collect();
         let s = shared.stats.snapshot();
 
         if let Ok(p) = shared.pairing.lock() {
@@ -96,7 +100,11 @@ fn main() {
         println!(
             "  {} | {} | {} pps | loss {:.1}% | jitter {:.1} ms | rtt {:.1} ms | accepted {} | rejected {}",
             if s.connected { "CONNECTED" } else { "waiting" },
-            st.active_device_name.as_deref().unwrap_or("no phone"),
+            if names.is_empty() {
+                "no phone".to_string()
+            } else {
+                names.join(" + ")
+            },
             s.pps,
             s.loss_permille as f32 / 10.0,
             s.jitter_us as f32 / 1000.0,

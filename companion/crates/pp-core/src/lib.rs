@@ -6,6 +6,7 @@
 
 pub mod backend;
 pub mod cloud;
+pub mod layout;
 pub mod log;
 pub mod server;
 pub mod stats;
@@ -13,7 +14,9 @@ pub mod store;
 pub mod trace;
 
 pub use backend::{BackendKind, VirtualPad};
-pub use server::{Command, Core, PairOutcome, PairingState, Shared, Status};
+pub use server::{
+    Command, Core, PairOutcome, PairingState, PlayerLive, Shared, Status, MAX_PLAYERS,
+};
 pub use stats::StatsSnapshot;
 pub use store::Config;
 

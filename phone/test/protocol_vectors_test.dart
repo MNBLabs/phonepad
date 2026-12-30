@@ -97,12 +97,50 @@ void main() {
               rumbleSmall: c['rumbleSmall'] as int,
               acceptedPps: c['acceptedPps'] as int,
               lossPermille: c['lossPermille'] as int,
+              player: c['player'] as int,
+              features: c['features'] as int,
             ),
             key,
           );
           final back = decodeFeedback(actual, key);
           expect(back.echoClientTimeMs, c['echoClientTimeMs'], reason: name);
           expect(back.rumbleLarge, c['rumbleLarge'], reason: name);
+          expect(back.player, c['player'], reason: name);
+          expect(back.features, c['features'], reason: name);
+
+        case 'layoutPart':
+          final key = unhex(c['sessionKey'] as String);
+          actual = encodeLayoutPart(
+            LayoutPart(
+              fromPc: c['fromPc'] as bool,
+              sessionId: c['sessionId'] as int,
+              transferId: c['transferId'] as int,
+              index: c['index'] as int,
+              count: c['count'] as int,
+              payload: unhex(c['payload'] as String),
+            ),
+            key,
+          );
+          final back = decodeLayoutPart(actual, key);
+          expect(back.fromPc, c['fromPc'], reason: name);
+          expect(back.index, c['index'], reason: name);
+          expect(hex(back.payload), c['payload'], reason: name);
+
+        case 'layoutAck':
+          final key = unhex(c['sessionKey'] as String);
+          actual = encodeLayoutAck(
+            LayoutAck(
+              fromPc: c['fromPc'] as bool,
+              sessionId: c['sessionId'] as int,
+              transferId: c['transferId'] as int,
+              next: c['next'] as int,
+              beyond: c['beyond'] as int,
+            ),
+            key,
+          );
+          final back = decodeLayoutAck(actual, key);
+          expect(back.next, c['next'], reason: name);
+          expect(back.beyond, c['beyond'], reason: name);
 
         case 'sessionReq':
           actual = encodeSessionReq(

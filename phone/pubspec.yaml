@@ -4,7 +4,7 @@ publish_to: 'none'
 
 # The build number after `+` must increase on every release or Android refuses
 # the upgrade.
-version: 1.1.0+2
+version: 1.2.0+3
 
 environment:
   sdk: ^3.12.2

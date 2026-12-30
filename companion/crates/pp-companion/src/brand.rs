@@ -22,6 +22,12 @@ pub const GOOD: Color32 = Color32::from_rgb(0x17, 0x7F, 0x4A);
 pub const WARN: Color32 = Color32::from_rgb(0x93, 0x5B, 0x00);
 pub const BAD: Color32 = Color32::from_rgb(0xC4, 0x38, 0x37);
 
+// --- night -------------------------------------------------------------------
+// Only ever inside a picture of the phone. The window itself is paper.
+
+pub const NIGHT: Color32 = Color32::from_rgb(0x0B, 0x0B, 0x14);
+pub const NIGHT_LINE: Color32 = Color32::from_rgb(0x24, 0x24, 0x3C);
+
 pub const RADIUS_M: u8 = 14;
 pub const RADIUS_S: u8 = 8;
 /// egui caps a corner radius at 255, which is a pill on anything shorter.
@@ -173,6 +179,17 @@ pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
             .rect_filled(r.rect, PILL, ACCENT_DEEP.gamma_multiply(0.35));
     }
     r
+}
+
+/// One of several places to be: the window's tabs, and small either-or choices.
+/// The chosen one is filled, so it reads without relying on colour.
+pub fn tab(ui: &mut egui::Ui, text: &str, on: bool) -> egui::Response {
+    let button =
+        egui::Button::new(RichText::new(text).color(if on { Color32::WHITE } else { INK2 }))
+            .fill(if on { INK } else { Color32::TRANSPARENT })
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(PILL);
+    ui.add(button)
 }
 
 /// A titled section. A heading and its content; the section is separated from

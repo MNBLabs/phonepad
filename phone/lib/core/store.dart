@@ -73,12 +73,17 @@ class AppSettings {
   /// introduction at someone who has been using the app for months.
   bool onboarded = false;
 
+  /// The tilt, in degrees, this player holds as straight ahead. Belongs to the
+  /// person and not to a layout: everyone's hands settle somewhere different.
+  double steerCentre = 0;
+
   Map<String, dynamic> toJson() => {
         'hapticsEnabled': hapticsEnabled,
         'hapticStrength': hapticStrength,
         'sendRateHz': sendRateHz,
         'activeLayoutId': activeLayoutId,
         'onboarded': onboarded,
+        'steerCentre': steerCentre,
       };
 
   static AppSettings fromJson(Map<String, dynamic> j) => AppSettings()
@@ -86,7 +91,8 @@ class AppSettings {
     ..hapticStrength = (j['hapticStrength'] as int?) ?? 60
     ..sendRateHz = (j['sendRateHz'] as int?) ?? 250
     ..activeLayoutId = j['activeLayoutId'] as String?
-    ..onboarded = (j['onboarded'] as bool?) ?? false;
+    ..onboarded = (j['onboarded'] as bool?) ?? false
+    ..steerCentre = (j['steerCentre'] as num?)?.toDouble() ?? 0;
 }
 
 /// Everything the app persists. Layouts are stored as raw JSON maps here and

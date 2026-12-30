@@ -1,6 +1,6 @@
 # Acceptance checklist
 
-Status as of 2026-11-09 (1.1.0); the 1.0.0 results below still stand. "Verified" means it was actually exercised on the real
+Status as of 2026-12-31 (1.2.0); the 1.1.0 and 1.0.0 results below still stand. "Verified" means it was actually exercised on the real
 S24 Ultra and the real PC and the result observed — not that the code looks
 right.
 
@@ -8,8 +8,9 @@ right.
 
 | Suite | Count | Status |
 |---|---|---|
-| `cargo test --workspace` | 95 | pass |
-| `flutter test` | 99 | pass |
+| `cargo test --workspace` | 135 | pass |
+| `flutter test` | 146 | pass |
+| `npm test` in `site/` (the game) | 25 | pass |
 
 Notable coverage, because line counts say little:
 
@@ -41,6 +42,38 @@ Notable coverage, because line counts say little:
   to one adapter, every port required, read back through a real `VARIANT`.
 - **Ad strip (1.1.0).** House placement without an ad unit, never under the
   content, clear of the gesture area, absent in landscape on a phone.
+
+- **Two players (1.2.0).** One phone dying releases its own controls and nobody
+  else's, tested with the other phone sending throughout; a third is refused; a
+  phone gets its own pad back.
+- **Layout transfer (1.2.0).** Every regular pattern of packet loss from one in
+  three to one in twenty, in both codecs. The first version starved on several.
+- **Motion (1.2.0).** Steering and aim in all four rotations and at every lean, no
+  jump anywhere in the travel, and nothing left behind when the sensor stops.
+- **The game (1.2.0).** Every stage finished by bots that see it 100 ms late and
+  turn no faster than a person; a minute of random input leaves nobody stuck.
+
+## Manual — verified for 1.2.0
+
+On the same Galaxy S24 Ultra and Windows 11 PC, over Wi-Fi, with release builds.
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Update over 1.1.0 | Pairings and an edited layout kept; connected at 4.9 to 7.6 ms |
+| 2 | Clean install | First run, search, pairing with a new code, connected |
+| 3 | Every button, both triggers, both sticks, by touch on the phone | All read back through XInput, both triggers 255, sticks to 32767 each way, at rest afterwards |
+| 4 | Rumble | A 447 ms effect from the companion's Test tab reached the phone's motor |
+| 5 | Layouts tab | The phone's own edited layout shown; Steering appeared on the phone when picked and went on Revert |
+| 6 | Layout files | Exported from the phone, app wiped and reinstalled, imported again: the same controller |
+| 7 | App killed with A held | Released 194 ms after asking Android to kill it, of which adb took 129 |
+| 8 | Two players | Player 1 held A for 11 s without a flicker while player 2 (`pp-fakephone`) sent 250 packets a second and left |
+| 9 | Tilt steering, by hand | Correct direction, 45° to full lock both ways, RT at the same time. The centre pulled to one side; softened, and Tilt can be held to set it |
+| 10 | Phone to browser | The Gamepad API sees a standard Xbox 360 pad with a rumble motor |
+| 11 | One Bar Left, played through on the phone | Finished first time in 11:30. Aiming fought steering and was slow; both changed. Then 4:40, "much better, ship it" |
+
+**Not checked:** two real phones at once; a phone with no gyroscope; the ARM64
+companion on a person's own Snapdragon PC (CI runs its tests on ARM64 hardware);
+starting with Windows across a real sign-in (the registry entry was checked).
 
 ## Manual — verified for 1.1.0
 

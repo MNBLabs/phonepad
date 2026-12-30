@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../app_controller.dart';
 import '../model/layout.dart';
+import '../model/motion.dart';
 import 'editor_screen.dart';
 import 'ad_strip.dart';
 import 'theme.dart';
@@ -186,6 +187,9 @@ class _LayoutTile extends StatelessWidget {
             subtitle: Text(
               [
                 '${layout.landscape.length} controls',
+                if (layout.motion.mode == MotionMode.steer) 'tilt steering',
+                if (layout.motion.mode == MotionMode.aim) 'gyro aim',
+                if (layout.motion.mode == MotionMode.steerAim) 'steer and aim',
                 if (isPreset) edited ? 'built-in, edited' : 'built-in',
               ].join(' · '),
               style: const TextStyle(color: kInk2, fontSize: 12),

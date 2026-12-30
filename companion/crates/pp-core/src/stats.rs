@@ -71,16 +71,44 @@ impl StatsSnapshot {
     }
 }
 
+impl Gauges {
+    /// Back to "nobody here".
+    pub fn reset(&self) {
+        for g in [
+            &self.pps,
+            &self.loss_permille,
+            &self.jitter_us,
+            &self.rtt_us,
+        ] {
+            g.store(0, REL);
+        }
+        self.connected.store(false, REL);
+        self.neutralised.store(false, REL);
+    }
+}
+
+/// Counters are for the whole companion; gauges are per player, because "one
+/// phone has stalled" and "both have" are different problems.
 #[derive(Default, Debug)]
 pub struct Stats {
     pub counters: Counters,
-    pub gauges: Gauges,
+    pub gauges: [Gauges; crate::server::MAX_PLAYERS],
 }
 
 impl Stats {
+    /// Everyone together: rates add up, everything else is the worst of them.
     pub fn snapshot(&self) -> StatsSnapshot {
+        self.collect(&self.gauges)
+    }
+
+    pub fn snapshot_of(&self, player: usize) -> StatsSnapshot {
+        self.collect(std::slice::from_ref(&self.gauges[player]))
+    }
+
+    fn collect(&self, gauges: &[Gauges]) -> StatsSnapshot {
         let c = &self.counters;
-        let g = &self.gauges;
+        let worst =
+            |f: fn(&Gauges) -> &AtomicU32| gauges.iter().map(|g| f(g).load(REL)).max().unwrap_or(0);
         StatsSnapshot {
             accepted: c.accepted.load(REL),
             rejected_malformed: c.rejected_malformed.load(REL),
@@ -93,12 +121,12 @@ impl Stats {
             neutralisations: c.neutralisations.load(REL),
             backend_errors: c.backend_errors.load(REL),
             discovery_requests: c.discovery_requests.load(REL),
-            pps: g.pps.load(REL),
-            loss_permille: g.loss_permille.load(REL),
-            jitter_us: g.jitter_us.load(REL),
-            rtt_us: g.rtt_us.load(REL),
-            connected: g.connected.load(REL),
-            neutralised: g.neutralised.load(REL),
+            pps: gauges.iter().map(|g| g.pps.load(REL)).sum(),
+            loss_permille: worst(|g| &g.loss_permille),
+            jitter_us: worst(|g| &g.jitter_us),
+            rtt_us: worst(|g| &g.rtt_us),
+            connected: gauges.iter().any(|g| g.connected.load(REL)),
+            neutralised: gauges.iter().any(|g| g.neutralised.load(REL)),
         }
     }
 }
@@ -201,12 +229,14 @@ mod tests {
         let s = Stats::default();
         s.counters.accepted.fetch_add(5, REL);
         s.counters.rejected_mac.fetch_add(2, REL);
-        s.gauges.connected.store(true, REL);
+        s.gauges[1].connected.store(true, REL);
         let snap = s.snapshot();
         assert_eq!(snap.accepted, 5);
         assert_eq!(snap.rejected_mac, 2);
         assert_eq!(snap.total_rejected(), 2);
         assert!(snap.connected);
+        assert!(s.snapshot_of(1).connected);
+        assert!(!s.snapshot_of(0).connected);
     }
 
     #[test]

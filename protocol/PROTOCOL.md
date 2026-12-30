@@ -41,6 +41,9 @@ silently dropped. Counters surface in the companion diagnostics pane.
 | `0x10` | INPUT | phone → PC :47801 |
 | `0x11` | FEEDBACK | PC → phone |
 | `0x12` | BYE | phone → PC |
+| `0x13` | CONTROL | phone → PC |
+| `0x14` | LAYOUT_PART | both |
+| `0x15` | LAYOUT_ACK | both |
 
 ---
 
@@ -187,6 +190,11 @@ companion.
 sessionKey = HKDF-SHA256(token, salt = clientNonce || serverNonce, info = "session")
 ```
 
+A phone that hears nothing repeats the **same bytes**, up to four times. A PC that sees the
+`clientNonce` of a session already open for that phone repeats its answer instead of opening
+another, which would change the key under a phone that had just accepted the first. (1.1
+opens another; the phone then recovers by reconnecting.)
+
 A fresh `sessionKey` per session means a captured stream cannot be replayed into a later
 session even if sequence numbers restart.
 
@@ -196,7 +204,7 @@ session even if sequence numbers restart.
 
 | off | size | field | |
 |---|---|---|---|
-| 0 | 4 | header | `flags` bit0 = gyro contributing |
+| 0 | 4 | header | `flags` bit0 = motion (tilt or gyro) is part of this state |
 | 4 | 4 | `sessionId` | |
 | 8 | 4 | `seq` | starts at 1, monotonic |
 | 12 | 4 | `clientTimeMs` | phone monotonic clock; the PC only ever echoes it back |
@@ -253,13 +261,91 @@ Failures increment a named counter and are visible in diagnostics.
 | 13 | 1 | `rumbleSmall` |
 | 14 | 2 | `acceptedPps` |
 | 16 | 2 | `lossPermille` |
-| 18 | 2 | reserved |
+| 18 | 1 | `player`: which player this phone is, from 1, following the XInput slot Windows gave its pad. `0` = not assigned yet |
+| 19 | 1 | `features`: bit0 = this PC accepts LAYOUT_PART |
 | 20 | 8 | `mac` over `bytes[0..20]` |
+
+Both of those bytes were reserved and zero before 1.2, so a 1.1 companion reads as
+"no player number, no layouts", and a 1.1 phone ignores them.
 
 ## BYE — 16 bytes
 
 Header, `sessionId` (4), `mac` (8). A courtesy for clean disconnects; the watchdog is the
 guarantee, not this.
+
+## CONTROL — 24 bytes, phone → PC
+
+| off | size | field |
+|---|---|---|
+| 0 | 4 | header, `flags` = command: `1` re-attach this phone's pad, `2` release everything |
+| 4 | 4 | `sessionId` |
+| 8 | 4 | `controlSeq`, counted separately from INPUT's `seq` |
+| 12 | 4 | reserved |
+| 16 | 8 | `mac` over `bytes[0..16]` |
+
+Sent three times. The PC acts only on a strictly higher `controlSeq`.
+
+---
+
+## Layouts — the phone's controller on the PC
+
+The companion can show and edit the layouts on the phone. A layout is far larger than an
+input packet and has to arrive whole, so it travels as a **document** in parts. Since 1.2.
+
+**LAYOUT_PART** — 16 + n + 8 bytes, n = 1..1000
+
+| off | size | field |
+|---|---|---|
+| 0 | 4 | header, `flags` bit0 = sent by the PC |
+| 4 | 4 | `sessionId` |
+| 8 | 4 | `transferId`, from 1, counted per direction and per session |
+| 12 | 2 | `index` |
+| 14 | 2 | `count` |
+| 16 | n | payload: exactly 1000 bytes in every part but the last |
+| .. | 8 | `mac` over everything before it |
+
+**LAYOUT_ACK** — 24 bytes
+
+| off | size | field |
+|---|---|---|
+| 0 | 4 | header, `flags` bit0 = sent by the PC |
+| 4 | 4 | `sessionId` |
+| 8 | 4 | `transferId` |
+| 12 | 2 | `next`: the first part still missing; equal to `count` when all have arrived |
+| 14 | 2 | `beyond`: bit *i* set = part `next + 1 + i` has arrived too |
+| 16 | 8 | `mac` over `bytes[0..16]` |
+
+- **A phone sends nothing until FEEDBACK has said the PC accepts it.** A 1.1 companion
+  reads into a 256-byte buffer, and Windows reports anything larger as an error.
+- **The direction is authenticated.** Both directions share the session key, so without
+  that bit a captured part could be sent back to whoever made it and still verify. Each
+  side rejects parts and acknowledgements marked as its own.
+- **At most 8 parts are in flight.** After 120 ms without news the *missing* parts are
+  resent, and only those. The first version resent everything after `next`; a loss pattern
+  that lined up with the burst then dropped the same part every time, for ever.
+- **Ids only go up.** A newer document replaces an unfinished older one, and a completed one
+  is acknowledged again if repeated but never delivered twice.
+- A document is at most 512 KiB.
+
+### Documents
+
+UTF-8 JSON with an `op`. A layout is as in [`LAYOUT_FORMAT.md`](LAYOUT_FORMAT.md), without
+the `format` fields. An unknown `op` is ignored.
+
+| `op` | direction | |
+|---|---|---|
+| `library` | phone → PC | `layouts`, the `active` id, the controller's `width` and `height`, and a `revision`. Sent when a session starts and whenever any of it changes |
+| `activate` | PC → phone | `id`: use this layout |
+| `preview` | PC → phone | `layout`: show it on the controller, keep nothing |
+| `revert` | PC → phone | end the preview |
+| `save` | PC → phone | `layout`: replace the layout with this id |
+| `add` | PC → phone | `layout`: keep it as a new one, under an id the phone chooses |
+| `rename` | PC → phone | `id`, `name` |
+
+The phone owns its layouts. Everything from the PC goes through the same sanitising as a
+file from a stranger, because it may *be* one: the companion passes on files people drop on
+its window. Every request except a preview is answered with a new `library`, including one
+that could not be honoured, so the PC shows what the phone has and not what it asked for.
 
 ---
 
@@ -267,7 +353,7 @@ guarantee, not this.
 
 | condition | action |
 |---|---|
-| no valid INPUT for **120 ms** | push all-zero neutral state to the virtual pad |
+| no valid INPUT for **120 ms** | push all-zero neutral state to **that phone's** virtual pad |
 | no valid INPUT for **2 s** | drop the session; phone must re-establish |
 | companion process exits | target unplugged (also enforced by ViGEm on handle close) |
 | backend error | neutral state, session dropped, error surfaced in the UI log |

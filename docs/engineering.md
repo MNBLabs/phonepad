@@ -18,7 +18,8 @@ docs/        Design, ADR, benchmarks, acceptance checklist
 
 Crates: `pp-protocol` (codec, MAC, pairing, replay, no I/O), `pp-core` (sockets,
 sessions, watchdog, backends, no UI), `pp-companion` (the egui window),
-`pp-fakephone` and `pp-vigem-probe` (test harnesses).
+`pp-fakephone` and `pp-vigem-probe` (test harnesses). `pp-fakephone --player 2`
+is a second phone, and `--library` gives it layouts to describe.
 
 ## Commands
 
@@ -86,9 +87,26 @@ anti-deadzone floor is applied. Applying the floor unconditionally makes every
 game read the pad as permanently deflected. There is a test for this; do not
 delete it.
 
-**The input thread must not sleep.** It drains the socket and ticks the
-watchdog. Re-attach needs a 400 ms gap in the pad, and that gap is a deadline
-the loop honours, not a `thread::sleep`.
+**The input thread must not sleep, or wait for Windows.** It drains the socket
+and ticks the watchdog for every player. Re-attach needs a 400 ms gap in the
+pad, and that gap is a deadline the loop honours, not a `thread::sleep`.
+Plugging a pad in takes as long as Windows likes, so a thread of its own does
+it; layout documents are only copied here and are parsed elsewhere.
+
+**Everything the watchdog guarantees is per player.** One phone dying releases
+its own controls within 120 ms and nobody else's. The test for it keeps the
+other phone sending throughout, because a watchdog that ran only when the
+socket was idle would pass without that.
+
+**Motion is an input to the state, never an addition to it.** Tilt goes through
+the same rebuild as fingers. Whatever stops it (pausing, backgrounding, losing
+the PC, a sensor that goes quiet for 100 ms) clears it, and the next rebuild
+does not have it. A tilted phone is a held stick; it must not outlive the
+reading that caused it.
+
+**The phone owns its layouts.** The companion edits a draft, and shows what the
+phone says it has. Everything it sends is sanitised on arrival like a file from
+a stranger. See `docs/ADR-003-layouts-on-the-pc.md`.
 
 **The companion window is a reader.** It never sits in the input path. If the UI
 froze completely the controller would keep working. Keep it that way.
@@ -97,7 +115,9 @@ froze completely the controller would keep working. Keep it that way.
 shape. The same values live in `phone/lib/ui/theme.dart`,
 `companion/crates/pp-companion/src/brand.rs` and `site/src/styles/global.css`
 by hand; when one changes, all three change. The mark is never redrawn: the
-path data in `brand/mark.svg` is embedded verbatim in each.
+path data in `brand/mark.svg` is embedded verbatim in each. The controller is
+drawn twice too: `controller_painter.dart` on the phone and `pad.rs` in the
+companion, which has to look like the phone.
 
 ## Running the tests on Windows
 
@@ -159,6 +179,29 @@ be run again.
   foreground layer is the whole designed tile and the background is only its
   edge continued outward, so any parallax reveals more field rather than a
   seam.
+
+- An acknowledgement that says only "everything up to N" is not enough. The
+  first layout transfer resent the whole window, and with one packet in three
+  lost in a regular pattern it dropped the same part every time and never
+  finished. The test that sweeps every regular loss pattern found it.
+- egui draws an outline thinner than a pixel with bright specks along its
+  curves, and a slider's trailing fill runs past its rail when corners are
+  fully rounded. `pad.rs` keeps lines above a pixel and fades them instead.
+- A tilt of zero is not how anyone holds a phone. The S24 lying on a table reads 3
+  degrees because of its camera bump, and hands sat 5 to 9 off. Steering eases into
+  the anti-deadzone over a few degrees where a thumb gets it at once.
+- `Display.getRotation()` has to be read with each motion sample. Turning the
+  phone from one landscape to the other is not a configuration change, so
+  nothing announces it.
+- One datagram is not a request. Asking for a session once meant that a single
+  loss, which happens now and then even on loopback, was reported as "The PC did
+  not answer". Anything that waits for a reply repeats itself, and the other side
+  has to recognise the repeat.
+- Do not run two copies of the loopback suite at once. On Windows a socket bound
+  to 127.0.0.1 takes datagrams from one bound to 0.0.0.0 on the same port, so one
+  suite's search for a free port steals the other's packets.
+- A Wi-Fi broadcast is never retransmitted. One discovery probe per search
+  meant one lost packet read as "No PC found"; there are three now.
 
 ## Conventions
 

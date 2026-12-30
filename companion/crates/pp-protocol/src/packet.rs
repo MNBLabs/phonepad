@@ -245,6 +245,11 @@ pub struct FeedbackPacket {
     pub rumble_small: u8,
     pub accepted_pps: u16,
     pub loss_permille: u16,
+    /// Which player this phone is, from 1. Zero until Windows has assigned the
+    /// pad a slot, and always zero from a 1.1 companion.
+    pub player: u8,
+    /// See [`crate::FEATURE_LAYOUTS`].
+    pub features: u8,
 }
 
 pub fn encode_feedback(p: &FeedbackPacket, key: &SessionKey, out: &mut [u8; FEEDBACK_LEN]) {
@@ -255,7 +260,8 @@ pub fn encode_feedback(p: &FeedbackPacket, key: &SessionKey, out: &mut [u8; FEED
     out[13] = p.rumble_small;
     put_u16(out, 14, p.accepted_pps);
     put_u16(out, 16, p.loss_permille);
-    put_u16(out, 18, 0); // reserved
+    out[18] = p.player;
+    out[19] = p.features;
     let tag = mac8(key, &out[..20]);
     out[20..28].copy_from_slice(&tag);
 }
@@ -272,6 +278,8 @@ pub fn decode_feedback(buf: &[u8], key: &SessionKey) -> Result<FeedbackPacket, D
         rumble_small: buf[13],
         accepted_pps: get_u16(buf, 14),
         loss_permille: get_u16(buf, 16),
+        player: buf[18],
+        features: buf[19],
     })
 }
 
@@ -325,6 +333,114 @@ pub fn decode_control(buf: &[u8], key: &SessionKey) -> Result<ControlPacket, Dec
         session_id: get_u32(buf, 4),
         control_seq: get_u32(buf, 8),
         command,
+    })
+}
+
+// --- LAYOUT ------------------------------------------------------------------
+
+const LAYOUT_PART_HEAD: usize = 16;
+/// Largest LAYOUT_PART datagram, and so the largest datagram there is.
+pub const LAYOUT_PART_MAX: usize = LAYOUT_PART_HEAD + crate::transfer::PART_PAYLOAD + 8;
+pub const LAYOUT_ACK_LEN: usize = 24;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutPart<'a> {
+    pub from_pc: bool,
+    pub session_id: u32,
+    /// Counts up per direction and per session. See [`crate::transfer`].
+    pub transfer_id: u32,
+    pub index: u16,
+    pub count: u16,
+    pub payload: &'a [u8],
+}
+
+pub fn encode_layout_part(p: &LayoutPart<'_>, key: &SessionKey) -> Vec<u8> {
+    let mut out = vec![0u8; LAYOUT_PART_HEAD];
+    put_header(
+        &mut out,
+        msg::LAYOUT_PART,
+        if p.from_pc {
+            crate::LAYOUT_FLAG_FROM_PC
+        } else {
+            0
+        },
+    );
+    put_u32(&mut out, 4, p.session_id);
+    put_u32(&mut out, 8, p.transfer_id);
+    put_u16(&mut out, 12, p.index);
+    put_u16(&mut out, 14, p.count);
+    out.extend_from_slice(p.payload);
+    let tag = mac8(key, &out);
+    out.extend_from_slice(&tag);
+    out
+}
+
+/// The MAC covers everything before it, payload included, so the payload's
+/// length is authenticated along with its content.
+pub fn decode_layout_part<'a>(
+    buf: &'a [u8],
+    key: &SessionKey,
+) -> Result<LayoutPart<'a>, DecodeError> {
+    check(buf, msg::LAYOUT_PART, LAYOUT_PART_HEAD + 1 + 8)?;
+    if buf.len() > LAYOUT_PART_MAX {
+        return Err(DecodeError::BadField("layout part too long"));
+    }
+    let end = buf.len() - 8;
+    if !verify_mac8(key, &buf[..end], &buf[end..]) {
+        return Err(DecodeError::BadMac);
+    }
+    Ok(LayoutPart {
+        from_pc: buf[3] & crate::LAYOUT_FLAG_FROM_PC != 0,
+        session_id: get_u32(buf, 4),
+        transfer_id: get_u32(buf, 8),
+        index: get_u16(buf, 12),
+        count: get_u16(buf, 14),
+        payload: &buf[LAYOUT_PART_HEAD..end],
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutAck {
+    pub from_pc: bool,
+    pub session_id: u32,
+    pub transfer_id: u32,
+    /// The first part still missing; equal to the count once all have arrived.
+    pub next: u16,
+    /// Bit `i` set: part `next + 1 + i` has arrived too, out of order.
+    pub beyond: u16,
+}
+
+pub fn encode_layout_ack(p: &LayoutAck, key: &SessionKey) -> [u8; LAYOUT_ACK_LEN] {
+    let mut out = [0u8; LAYOUT_ACK_LEN];
+    put_header(
+        &mut out,
+        msg::LAYOUT_ACK,
+        if p.from_pc {
+            crate::LAYOUT_FLAG_FROM_PC
+        } else {
+            0
+        },
+    );
+    put_u32(&mut out, 4, p.session_id);
+    put_u32(&mut out, 8, p.transfer_id);
+    put_u16(&mut out, 12, p.next);
+    put_u16(&mut out, 14, p.beyond);
+    let tag = mac8(key, &out[..16]);
+    out[16..24].copy_from_slice(&tag);
+    out
+}
+
+pub fn decode_layout_ack(buf: &[u8], key: &SessionKey) -> Result<LayoutAck, DecodeError> {
+    check(buf, msg::LAYOUT_ACK, LAYOUT_ACK_LEN)?;
+    if !verify_mac8(key, &buf[..16], &buf[16..24]) {
+        return Err(DecodeError::BadMac);
+    }
+    Ok(LayoutAck {
+        from_pc: buf[3] & crate::LAYOUT_FLAG_FROM_PC != 0,
+        session_id: get_u32(buf, 4),
+        transfer_id: get_u32(buf, 8),
+        next: get_u16(buf, 12),
+        beyond: get_u16(buf, 14),
     })
 }
 
@@ -869,6 +985,8 @@ mod tests {
             rumble_small: 64,
             accepted_pps: 250,
             loss_permille: 3,
+            player: 2,
+            features: crate::FEATURE_LAYOUTS,
         };
         let mut buf = [0u8; FEEDBACK_LEN];
         encode_feedback(&p, &KEY, &mut buf);
@@ -896,6 +1014,45 @@ mod tests {
             tampered[8] ^= 0x01;
             assert_eq!(decode_control(&tampered, &KEY), Err(DecodeError::BadMac));
         }
+    }
+
+    #[test]
+    fn layout_messages_round_trip_and_reject_forgery() {
+        for payload in [&b"x"[..], &[7u8; crate::transfer::PART_PAYLOAD][..]] {
+            let p = LayoutPart {
+                from_pc: true,
+                session_id: 77,
+                transfer_id: 3,
+                index: 1,
+                count: 9,
+                payload,
+            };
+            let buf = encode_layout_part(&p, &KEY);
+            assert!(buf.len() <= LAYOUT_PART_MAX);
+            assert_eq!(decode_layout_part(&buf, &KEY).unwrap(), p);
+            assert_eq!(peek_session_id(&buf), Some(77));
+
+            // Every byte is covered: header, counters, payload and length.
+            for i in 3..buf.len() {
+                let mut bad = buf.clone();
+                bad[i] ^= 1;
+                assert_eq!(decode_layout_part(&bad, &KEY), Err(DecodeError::BadMac));
+            }
+            assert!(decode_layout_part(&buf[..buf.len() - 1], &KEY).is_err());
+        }
+        assert!(decode_layout_part(&[0x50, 1, 0x14, 0], &KEY).is_err());
+
+        let a = LayoutAck {
+            from_pc: false,
+            session_id: 77,
+            transfer_id: 3,
+            next: 4,
+            beyond: 0b101,
+        };
+        let mut buf = encode_layout_ack(&a, &KEY);
+        assert_eq!(decode_layout_ack(&buf, &KEY).unwrap(), a);
+        buf[12] ^= 1;
+        assert_eq!(decode_layout_ack(&buf, &KEY), Err(DecodeError::BadMac));
     }
 
     #[test]
