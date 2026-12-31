@@ -134,6 +134,13 @@ be run again.
 - Windows rounds `SO_RCVTIMEO` up to the ~15.6 ms scheduler tick, which caps a
   blocking sender at ~65 Hz however fast you ask it to go. `pp-fakephone` uses a
   non-blocking socket and `yield_now` because of this.
+- Never wait for a datagram with `SO_RCVTIMEO`. On Windows a receive that times
+  out can take an arriving datagram with it: 24 of 35,000 short exchanges on a
+  busy PC, once for two seconds on end, against none in 84,000 waiting any other
+  way. Players saw "The PC did not answer" now and then. `pp-core/src/listen.rs`
+  waits with `WSAPoll` instead. It was first put down to ordinary packet loss
+  and papered over with retries, until a test went unanswered five times running
+  and that stopped being believable.
 - A rate published on a periodic tick and divided by an assumed exactly-one
   second reads high; divide by the elapsed window.
 - Re-measuring RTT against a *stale* echo makes it climb forever once sending
@@ -194,8 +201,7 @@ be run again.
   phone from one landscape to the other is not a configuration change, so
   nothing announces it.
 - One datagram is not a request. Asking for a session once meant that a single
-  loss, which happens now and then even on loopback, was reported as "The PC did
-  not answer". Anything that waits for a reply repeats itself, and the other side
+  loss on the Wi-Fi was reported as "The PC did not answer". Anything that waits for a reply repeats itself, and the other side
   has to recognise the repeat.
 - Do not run two copies of the loopback suite at once. On Windows a socket bound
   to 127.0.0.1 takes datagrams from one bound to 0.0.0.0 on the same port, so one

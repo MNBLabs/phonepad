@@ -8,7 +8,7 @@ right.
 
 | Suite | Count | Status |
 |---|---|---|
-| `cargo test --workspace` | 135 | pass |
+| `cargo test --workspace` | 138 | pass |
 | `flutter test` | 146 | pass |
 | `npm test` in `site/` (the game) | 25 | pass |
 

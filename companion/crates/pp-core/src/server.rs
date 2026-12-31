@@ -7,7 +7,6 @@
 //! guaranteed tick even while packets are pouring in.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -23,6 +22,7 @@ use pp_protocol::*;
 
 use crate::backend::{self, BackendKind, VirtualPad};
 use crate::layout::Library;
+use crate::listen::Listener;
 use crate::log::{Level, Log};
 use crate::stats::{RateTracker, Stats};
 use crate::store::{self, Config};
@@ -55,8 +55,8 @@ const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 /// How long the companion's rumble test buzzes the phone.
 pub const RUMBLE_TEST: Duration = Duration::from_millis(900);
 
-const INPUT_READ_TIMEOUT: Duration = Duration::from_millis(15);
-const DISCOVERY_READ_TIMEOUT: Duration = Duration::from_millis(200);
+const INPUT_WAIT: Duration = Duration::from_millis(15);
+const DISCOVERY_WAIT: Duration = Duration::from_millis(200);
 const REL: Ordering = Ordering::Relaxed;
 
 // --- shared state ------------------------------------------------------------
@@ -518,22 +518,16 @@ fn plug_thread(jobs: Receiver<PlugJob>, done: Sender<PlugDone>) {
     }
 }
 
-fn bind_udp(port: u16, timeout: Duration) -> Result<UdpSocket, String> {
+fn bind_udp(port: u16) -> Result<Listener, String> {
     let sock = UdpSocket::bind(("0.0.0.0", port)).map_err(|e| {
         format!(
             "cannot bind UDP port {port}: {e}. Another program may be using it, \
              or Windows Firewall may be blocking it."
         )
     })?;
-    sock.set_read_timeout(Some(timeout))
-        .map_err(|e| format!("cannot set read timeout on port {port}: {e}"))?;
     sock.set_broadcast(true)
         .map_err(|e| format!("cannot enable broadcast on port {port}: {e}"))?;
-    Ok(sock)
-}
-
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    Listener::new(sock).map_err(|e| format!("cannot prepare port {port}: {e}"))
 }
 
 /// Windows reports a datagram larger than the buffer as an error rather than
@@ -556,9 +550,9 @@ fn input_thread(
     initial_backend: BackendKind,
     documents: Sender<(usize, Vec<u8>)>,
 ) {
-    let sock = match bind_udp(port, INPUT_READ_TIMEOUT) {
+    let sock = match bind_udp(port) {
         Ok(s) => {
-            let bound = s.local_addr().map(|a| a.to_string()).ok();
+            let bound = s.socket().local_addr().map(|a| a.to_string()).ok();
             shared.set_status(|st| st.input_bound = bound.clone());
             shared.log(
                 Level::Info,
@@ -600,7 +594,7 @@ fn input_thread(
 /// window sees is published into [`Shared`].
 struct Engine {
     shared: Arc<Shared>,
-    sock: UdpSocket,
+    sock: Listener,
     slots: [Slot; MAX_PLAYERS],
     backend: BackendKind,
     plug_tx: Sender<PlugJob>,
@@ -631,9 +625,9 @@ impl Engine {
             self.watch_for_cloud_clients();
             self.settle_pads();
 
-            match self.sock.recv_from(&mut buf) {
-                Ok((n, from)) => self.datagram(&buf[..n], from),
-                Err(e) if is_timeout(&e) => {}
+            match self.sock.recv(&mut buf, INPUT_WAIT) {
+                Ok(Some((n, from))) => self.datagram(&buf[..n], from),
+                Ok(None) => {}
                 Err(e) if is_oversized(&e) => {
                     self.count(|c| &c.rejected_malformed);
                 }
@@ -1009,7 +1003,7 @@ impl Engine {
         };
         let mut out = [0u8; FEEDBACK_LEN];
         encode_feedback(&fb, &s.key, &mut out);
-        if let Err(e) = self.sock.send_to(&out, s.addr) {
+        if let Err(e) = self.sock.socket().send_to(&out, s.addr) {
             self.shared
                 .log(Level::Warn, format!("could not send feedback: {e}"));
         }
@@ -1209,7 +1203,7 @@ impl Engine {
         };
         let mut out = [0u8; SESSION_RESP_LEN];
         encode_session_resp(&resp, &token, &mut out);
-        if let Err(e) = self.sock.send_to(&out, from) {
+        if let Err(e) = self.sock.socket().send_to(&out, from) {
             self.shared.log(
                 Level::Warn,
                 format!("could not reply to session request: {e}"),
@@ -1300,7 +1294,7 @@ impl Engine {
         else {
             return false;
         };
-        let _ = self.sock.send_to(&s.answer, from);
+        let _ = self.sock.socket().send_to(&s.answer, from);
         true
     }
 
@@ -1353,7 +1347,7 @@ impl Engine {
             &s.key,
         );
         let addr = s.addr;
-        let _ = self.sock.send_to(&ack, addr); // a lost ack is repaired by the resend
+        let _ = self.sock.socket().send_to(&ack, addr); // a lost ack is repaired by the resend
         Ok(())
     }
 
@@ -1404,7 +1398,7 @@ impl Engine {
                     },
                     &s.key,
                 );
-                let _ = self.sock.send_to(&part, s.addr);
+                let _ = self.sock.socket().send_to(&part, s.addr);
             }
         }
     }
@@ -1433,9 +1427,9 @@ fn layout_thread(shared: Arc<Shared>, inbox: Receiver<(usize, Vec<u8>)>) {
 // --- discovery + pairing thread ----------------------------------------------
 
 fn discovery_thread(shared: Arc<Shared>, port: u16) {
-    let sock = match bind_udp(port, DISCOVERY_READ_TIMEOUT) {
+    let sock = match bind_udp(port) {
         Ok(s) => {
-            let bound = s.local_addr().map(|a| a.to_string()).ok();
+            let bound = s.socket().local_addr().map(|a| a.to_string()).ok();
             shared.set_status(|st| st.discovery_bound = bound.clone());
             shared.log(
                 Level::Info,
@@ -1457,9 +1451,9 @@ fn discovery_thread(shared: Arc<Shared>, port: u16) {
             p.expire_if_due(Instant::now());
         }
 
-        let (n, from) = match sock.recv_from(&mut buf) {
-            Ok(v) => v,
-            Err(e) if is_timeout(&e) => continue,
+        let (n, from) = match sock.recv(&mut buf, DISCOVERY_WAIT) {
+            Ok(Some(v)) => v,
+            Ok(None) => continue,
             Err(e) => {
                 shared.log(Level::Warn, format!("discovery recv failed: {e}"));
                 continue;
@@ -1469,11 +1463,11 @@ fn discovery_thread(shared: Arc<Shared>, port: u16) {
         match peek_type(&buf[..n]) {
             Some(msg::DISCOVER_REQ) => {
                 let hostname = advertised_name(&shared);
-                on_discover(&shared, &sock, &buf[..n], from, &hostname)
+                on_discover(&shared, sock.socket(), &buf[..n], from, &hostname)
             }
-            Some(msg::PAIR_REQ) => on_pair_req(&shared, &sock, &buf[..n], from),
-            Some(msg::PAIR_COMMIT) => on_pair_commit(&shared, &sock, &buf[..n], from),
-            Some(msg::PAIR_CONFIRM) => on_pair_confirm(&shared, &sock, &buf[..n], from),
+            Some(msg::PAIR_REQ) => on_pair_req(&shared, sock.socket(), &buf[..n], from),
+            Some(msg::PAIR_COMMIT) => on_pair_commit(&shared, sock.socket(), &buf[..n], from),
+            Some(msg::PAIR_CONFIRM) => on_pair_confirm(&shared, sock.socket(), &buf[..n], from),
             _ => {
                 shared.stats.counters.rejected_malformed.fetch_add(1, REL);
             }
