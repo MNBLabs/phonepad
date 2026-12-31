@@ -2,6 +2,10 @@ package dev.phonepad.phonepad
 
 import android.content.Context
 import android.graphics.Rect
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
@@ -12,6 +16,7 @@ import android.os.VibratorManager
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -23,12 +28,20 @@ import java.net.NetworkInterface
  * docs/ADR-001-architecture.md) because a platform-channel hop per packet would
  * *add* latency, not remove it. What is here is the set of things Dart genuinely
  * cannot reach: display refresh rate, the Wi-Fi latency lock, system gesture
- * exclusion, crisp haptics, and the local networks discovery has to reach.
+ * exclusion, crisp haptics, the motion sensors, and the local networks discovery
+ * has to reach.
  */
 class MainActivity : FlutterActivity() {
 
     private companion object {
         const val CHANNEL = "dev.phonepad/platform"
+        const val MOTION_CHANNEL = "dev.phonepad/motion"
+
+        /**
+         * 200 readings a second, the most Android gives without the
+         * HIGH_SAMPLING_RATE_SENSORS permission, and close to the send rate.
+         */
+        const val MOTION_PERIOD_US = 5_000
 
         /** Interface names that are never a local network a PC could be on. */
         val CARRIER_PREFIXES = listOf("rmnet", "ccmni", "v4-", "clat", "tun", "ppp", "dummy", "ifb")
@@ -43,6 +56,9 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, MOTION_CHANNEL)
+            .setStreamHandler(motion)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
@@ -63,6 +79,7 @@ class MainActivity : FlutterActivity() {
                             result.success(null)
                         }
                         "getDisplayInfo" -> result.success(displayInfo())
+                        "getMotionSupport" -> result.success(motionSupport())
                         "haptic" -> {
                             haptic(
                                 call.argument<String>("kind") ?: "tick",
@@ -91,6 +108,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        motion.stop()
         releaseWifiLock()
         super.onDestroy()
     }
@@ -297,6 +315,94 @@ class MainActivity : FlutterActivity() {
                 name.startsWith("softap") || name.startsWith("wlan") -> "hotspot"
             else -> "other"
         }
+
+    // --- motion ----------------------------------------------------------------
+
+    private val sensors by lazy { getSystemService(Context.SENSOR_SERVICE) as? SensorManager }
+
+    private fun motionSupport(): Map<String, Any> {
+        val up = sensors?.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sensors?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        val gyro = sensors?.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        return mapOf("steer" to (up != null), "aim" to (up != null && gyro != null))
+    }
+
+    /**
+     * Streams [upX, upY, upZ, turnX, turnY, turnZ, displayRotation] while Dart is
+     * listening, and holds no sensor otherwise. Dart listens only while the
+     * controller is on screen and being played.
+     *
+     * The display rotation goes with every reading rather than being announced
+     * when it changes, because turning the phone from one landscape to the other
+     * is not a configuration change and nothing would announce it.
+     */
+    private val motion = object : EventChannel.StreamHandler, SensorEventListener {
+        private var sink: EventChannel.EventSink? = null
+        private val up = DoubleArray(3)
+        private val turn = DoubleArray(3)
+        private var haveUp = false
+        private var gyroDrives = false
+
+        override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+            stop()
+            val manager = sensors
+            val wantGyro = (arguments as? Map<*, *>)?.get("gyro") == true
+            val gravity = manager?.getDefaultSensor(Sensor.TYPE_GRAVITY)
+                ?: manager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            if (manager == null || gravity == null) {
+                events.error("NO_SENSOR", "This phone has no motion sensor", null)
+                return
+            }
+            sink = events
+            manager.registerListener(this, gravity, MOTION_PERIOD_US)
+            val gyro = if (wantGyro) manager.getDefaultSensor(Sensor.TYPE_GYROSCOPE) else null
+            if (gyro != null) {
+                gyroDrives = manager.registerListener(this, gyro, MOTION_PERIOD_US)
+            }
+        }
+
+        override fun onCancel(arguments: Any?) = stop()
+
+        fun stop() {
+            sensors?.unregisterListener(this)
+            sink = null
+            haveUp = false
+            gyroDrives = false
+            turn.fill(0.0)
+        }
+
+        override fun onSensorChanged(e: SensorEvent) {
+            val isGyro = e.sensor.type == Sensor.TYPE_GYROSCOPE
+            when (e.sensor.type) {
+                Sensor.TYPE_GYROSCOPE ->
+                    for (i in 0..2) turn[i] = e.values[i].toDouble()
+                Sensor.TYPE_ACCELEROMETER ->
+                    // Without a gravity sensor, smooth the accelerometer enough
+                    // that a bump does not read as a steering input.
+                    for (i in 0..2) {
+                        val v = e.values[i].toDouble()
+                        up[i] = if (haveUp) up[i] + (v - up[i]) * 0.12 else v
+                    }
+                else -> for (i in 0..2) up[i] = e.values[i].toDouble()
+            }
+            if (!isGyro) haveUp = true
+            // One event per reading of whichever sensor matters.
+            if (!haveUp || isGyro != gyroDrives) return
+            sink?.success(
+                doubleArrayOf(
+                    up[0], up[1], up[2], turn[0], turn[1], turn[2],
+                    displayRotation().toDouble()
+                )
+            )
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    @Suppress("DEPRECATION")
+    private fun displayRotation(): Int =
+        (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display else windowManager.defaultDisplay)
+            ?.rotation ?: 0
 
     // --- haptics ---------------------------------------------------------------
 

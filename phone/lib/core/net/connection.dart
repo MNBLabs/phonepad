@@ -13,6 +13,7 @@ import 'package:flutter/foundation.dart';
 import '../../platform/phonepad_platform.dart';
 import '../protocol/packets.dart';
 import '../protocol/pairing_crypto.dart';
+import '../protocol/transfer.dart';
 import '../store.dart';
 
 enum ConnectionPhase {
@@ -65,6 +66,13 @@ const _feedbackTimeout = Duration(milliseconds: 900);
 const _reconnectInterval = Duration(seconds: 1);
 const _discoveryTimeout = Duration(milliseconds: 1200);
 
+/// When, within one search, the probe is sent.
+const _probeTimes = [
+  Duration.zero,
+  Duration(milliseconds: 200),
+  Duration(milliseconds: 500),
+];
+
 /// Where a discovery probe goes.
 ///
 /// * The subnet broadcast of every local link: the phone's Wi-Fi, and any
@@ -108,6 +116,27 @@ class PhonePadConnection extends ChangeNotifier {
   /// Called when the PC reports what the game wants the motors to do. Set by
   /// the controller screen, so rumble stops the moment that screen is left.
   void Function(int large, int small)? onRumble;
+
+  /// Whether tilt or gyro is part of [state] right now. Asked for each packet.
+  bool Function()? motionContributing;
+
+  /// Which player Windows says this is, from 1, or 0 if it has not said.
+  int player = 0;
+
+  /// The PC can receive layouts. Fires once per session, and never against a
+  /// companion older than 1.2.
+  VoidCallback? onLayoutsWanted;
+
+  /// A whole document arrived from the PC. Authenticated, not yet trusted.
+  void Function(Uint8List document)? onDocument;
+
+  bool _layoutsSupported = false;
+  IncomingDocument _incoming = IncomingDocument();
+  OutgoingDocument? _outgoing;
+  Uint8List? _queuedDocument;
+  int _nextTransfer = 0;
+
+  bool get layoutsSupported => _layoutsSupported && isConnected;
 
   Timer? _sendTimer;
   Timer? _housekeepingTimer;
@@ -190,6 +219,11 @@ class PhonePadConnection extends ChangeNotifier {
       return;
     }
 
+    if (type == Msg.layoutPart || type == Msg.layoutAck) {
+      _handleLayout(type, buf);
+      return;
+    }
+
     if (type == Msg.discoverResp) {
       _handleDiscoverResp(buf, dg.address);
       // Discovery is a broadcast fan-in: several PCs may answer, so this does
@@ -236,17 +270,27 @@ class PhonePadConnection extends ChangeNotifier {
       _data.pairedPcs.map((p) => p.lastAddress).whereType<String>(),
     );
 
-    for (final t in targets) {
-      final addr = InternetAddress.tryParse(t);
-      if (addr == null) continue;
-      try {
-        sock.send(probe, addr, kDiscoveryPort);
-      } catch (e) {
-        debugPrint('PhonePad: probe to $t failed: $e');
+    // Three times, not once. A broadcast over Wi-Fi is never retransmitted, so
+    // one lost packet used to be the whole search, and read as "No PC found".
+    // A PC that answers more than once is still listed once.
+    var waited = Duration.zero;
+    for (final at in _probeTimes) {
+      if (at > waited) await Future<void>.delayed(at - waited);
+      waited = at;
+      // A connection made in the meantime ends the search.
+      if (_phase != ConnectionPhase.searching) break;
+      for (final t in targets) {
+        final addr = InternetAddress.tryParse(t);
+        if (addr == null) continue;
+        try {
+          sock.send(probe, addr, kDiscoveryPort);
+        } catch (e) {
+          debugPrint('PhonePad: probe to $t failed: $e');
+        }
       }
     }
 
-    await Future<void>.delayed(timeout);
+    if (timeout > waited) await Future<void>.delayed(timeout - waited);
     if (_phase == ConnectionPhase.searching) {
       _setPhase(ConnectionPhase.idle);
     }
@@ -428,7 +472,25 @@ class PhonePadConnection extends ChangeNotifier {
     return _openSession(announce: true);
   }
 
+  /// Which attempt to open a session is the current one, and whether it is
+  /// still going. Two at once would each keep replacing the other's session.
+  int _opening = 0;
+  bool _isOpening = false;
+
   Future<bool> _openSession({bool announce = false}) async {
+    final mine = ++_opening;
+    _isOpening = true;
+    try {
+      return await _tryOpenSession(announce: announce, mine: mine);
+    } finally {
+      if (mine == _opening) _isOpening = false;
+    }
+  }
+
+  Future<bool> _tryOpenSession({
+    required bool announce,
+    required int mine,
+  }) async {
     final pc = _pc;
     final addr = _pcAddress;
     final token = pc?.tokenBytes;
@@ -440,18 +502,30 @@ class PhonePadConnection extends ChangeNotifier {
     if (announce) _setPhase(ConnectionPhase.connecting);
     final sock = await _ensureSocket();
 
+    // Asked up to four times. This is UDP, and a single lost datagram used to
+    // be reported as "The PC did not answer". The request is the same bytes
+    // each time, so the PC gives the same answer rather than opening another
+    // session behind the first.
     final clientNonce = randomBytes(16);
-    sock.send(
-      encodeSessionReq(
-        deviceId: _data.deviceIdBytes,
-        clientNonce: clientNonce,
-        token: token,
-      ),
-      addr,
-      _inputPort,
+    final request = encodeSessionReq(
+      deviceId: _data.deviceIdBytes,
+      clientNonce: clientNonce,
+      token: token,
     );
-
-    final raw = await _awaitReply(Msg.sessionResp, const Duration(seconds: 2));
+    Uint8List? raw;
+    for (var attempt = 0; attempt < 4 && raw == null; attempt++) {
+      try {
+        sock.send(request, addr, _inputPort);
+      } catch (e) {
+        debugPrint('PhonePad: session request failed: $e');
+      }
+      raw = await _awaitReply(
+        Msg.sessionResp,
+        const Duration(milliseconds: 600),
+      );
+      // A newer attempt, a rebind or a disconnect has taken over.
+      if (mine != _opening || !identical(_socket, sock)) return false;
+    }
     if (raw == null) {
       _setPhase(
         announce ? ConnectionPhase.failed : ConnectionPhase.reconnecting,
@@ -475,7 +549,8 @@ class PhonePadConnection extends ChangeNotifier {
         SessionStatus.unknownDevice => 'The PC has forgotten this phone. Pair again.',
         SessionStatus.noBackend =>
           'The PC has no virtual controller available. Check ViGEmBus.',
-        SessionStatus.serverBusy => 'Another phone is already connected.',
+        SessionStatus.serverBusy =>
+          'Two phones are already playing on this PC. Disconnect one first.',
         _ => 'The PC refused the connection (${resp.status.name}).',
       };
       _setPhase(ConnectionPhase.failed, error: reason);
@@ -490,6 +565,12 @@ class PhonePadConnection extends ChangeNotifier {
     // The PC starts each session's control counter at zero, so restart ours in
     // step rather than relying on it happening to stay ahead.
     _controlSeq = 0;
+    _layoutsSupported = false;
+    _incoming = IncomingDocument();
+    _outgoing = null;
+    _queuedDocument = null;
+    _nextTransfer = 0;
+    player = 0;
     _lastEchoMs = -1;
     _lastFeedbackAt = DateTime.now();
     _reconnectAttempts = 0;
@@ -509,7 +590,10 @@ class PhonePadConnection extends ChangeNotifier {
 
     // Unconditional repeat. Any single lost packet is corrected within one
     // period, which is why this can be UDP with no retransmission.
-    _sendTimer = Timer.periodic(Duration(milliseconds: periodMs), (_) => _send());
+    _sendTimer = Timer.periodic(Duration(milliseconds: periodMs), (_) {
+      _send();
+      _pumpDocument();
+    });
     _housekeepingTimer =
         Timer.periodic(const Duration(milliseconds: 250), (_) => _housekeeping());
   }
@@ -519,6 +603,97 @@ class PhonePadConnection extends ChangeNotifier {
     _sendTimer = null;
     _housekeepingTimer?.cancel();
     _housekeepingTimer = null;
+  }
+
+  // --- layouts --------------------------------------------------------------
+
+  /// Send a document to the PC. A newer one replaces one still waiting, since
+  /// each describes everything.
+  void sendDocument(Uint8List document) {
+    if (!_layoutsSupported || document.isEmpty) return;
+    if (document.length > kMaxDocument) {
+      debugPrint('PhonePad: ${document.length} bytes of layouts is too many');
+      return;
+    }
+    _queuedDocument = document;
+  }
+
+  void _pumpDocument() {
+    final sock = _socket;
+    final enc = _encoder;
+    final addr = _pcAddress;
+    if (sock == null || enc == null || addr == null) return;
+    if (_phase != ConnectionPhase.connected) return;
+
+    final now = _clock.elapsedMilliseconds;
+    var out = _outgoing;
+    if (out == null || out.isDone || out.hasFailed) {
+      final next = _queuedDocument;
+      if (next == null) return;
+      _queuedDocument = null;
+      out = _outgoing = OutgoingDocument(++_nextTransfer, next, now);
+    }
+    for (final index in out.poll(now)) {
+      final bytes = encodeLayoutPart(
+        LayoutPart(
+          fromPc: false,
+          sessionId: _sessionId,
+          transferId: out.id,
+          index: index,
+          count: out.count,
+          payload: out.part(index),
+        ),
+        enc.sessionKey,
+      );
+      try {
+        sock.send(bytes, addr, _inputPort);
+      } catch (_) {
+        /* resent if it mattered */
+      }
+    }
+  }
+
+  void _handleLayout(int type, Uint8List buf) {
+    final enc = _encoder;
+    final addr = _pcAddress;
+    if (enc == null || addr == null) return;
+    try {
+      if (type == Msg.layoutAck) {
+        final a = decodeLayoutAck(buf, enc.sessionKey);
+        if (!a.fromPc || a.sessionId != _sessionId) return;
+        _outgoing?.onAck(
+          a.transferId,
+          a.next,
+          a.beyond,
+          _clock.elapsedMilliseconds,
+        );
+        return;
+      }
+      final p = decodeLayoutPart(buf, enc.sessionKey);
+      if (!p.fromPc || p.sessionId != _sessionId) return;
+      final r = _incoming.onPart(p.transferId, p.index, p.count, p.payload);
+      final next = r.next;
+      if (next != null) {
+        _socket?.send(
+          encodeLayoutAck(
+            LayoutAck(
+              fromPc: false,
+              sessionId: _sessionId,
+              transferId: p.transferId,
+              next: next,
+              beyond: r.beyond,
+            ),
+            enc.sessionKey,
+          ),
+          addr,
+          _inputPort,
+        );
+      }
+      final document = r.document;
+      if (document != null) onDocument?.call(document);
+    } on ProtocolException {
+      return; // forged, or left over from another session
+    }
   }
 
   int _controlSeq = 0;
@@ -577,7 +752,7 @@ class PhonePadConnection extends ChangeNotifier {
       seq: _seq,
       clientTimeMs: _clock.elapsedMilliseconds & 0xFFFFFFFF,
       rttUs: _rttUs,
-      flags: 0,
+      flags: (motionContributing?.call() ?? false) ? kInputFlagMotion : 0,
       state: state,
     );
 
@@ -610,6 +785,14 @@ class PhonePadConnection extends ChangeNotifier {
     stats.rumbleLarge = fb.rumbleLarge;
     stats.rumbleSmall = fb.rumbleSmall;
     onRumble?.call(fb.rumbleLarge, fb.rumbleSmall);
+    if (fb.player != player) {
+      player = fb.player;
+      notifyListeners();
+    }
+    if (!_layoutsSupported && fb.features & kFeatureLayouts != 0) {
+      _layoutsSupported = true;
+      onLayoutsWanted?.call();
+    }
 
     // Only a *new* echo says anything about the current round trip. Measuring
     // against a stale one makes RTT climb forever after packets stop, which
@@ -668,6 +851,7 @@ class PhonePadConnection extends ChangeNotifier {
     }
 
     if (_phase == ConnectionPhase.reconnecting &&
+        !_isOpening &&
         silence > _feedbackTimeout + _reconnectInterval) {
       _lastFeedbackAt = now; // rate-limit the retries
       // From the second attempt on, start from a fresh socket. Measured on a
@@ -696,6 +880,8 @@ class PhonePadConnection extends ChangeNotifier {
         /* the watchdog covers us either way */
       }
     }
+    _opening++; // an attempt still in flight must not finish after this
+    _isOpening = false;
     _stopPumps();
     state.reset();
     _encoder = null;

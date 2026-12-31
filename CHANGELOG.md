@@ -4,6 +4,59 @@ Notable changes, newest first. Dates are ISO. Versions follow
 [semantic versioning](https://semver.org/): the wire protocol version is
 separate and is stated per release when it changes.
 
+## [1.2.0] — 2026-12-31
+
+Update **both** the app and the companion to get everything here. 1.1 and 1.2
+still work together; phones stay paired, and your layouts are kept.
+
+### Added
+- **Tilt steering.** Hold the phone like a wheel and it steers: tilt moves the
+  left stick, so any racing game that takes a controller takes it. Choose the new
+  **Wheel** layout, which has steering on and big pedals under both thumbs, or
+  turn it on in any other layout. Full lock is adjustable, press and
+  hold **Tilt** on the controller to make the way you are holding it straight
+  ahead, and tap it to pause steering for menus.
+- **Gyro aim.** Turning the phone moves the right stick on top of your thumb:
+  always, only while LT is held, or only while your thumb is on the stick. Off
+  unless you turn it on.
+- **Both.** Tilt to steer; hold LB and the phone aims instead, until you let go. For
+  games that drive and shoot. The new **Arcade** layout is set up for it.
+- **One Bar Left**, a free retro game for trying it all on, at
+  <https://phonepad.dynshift.com/play/>: steer, swing, aim and fire across a
+  blacked-out city. It runs in the browser with any controller or a keyboard, and
+  the companion's Test tab opens it.
+- **Your layouts on the PC.** The companion's new **Layouts** tab shows the
+  controller on your phone and every layout on it. Drag, resize and tune with a
+  mouse; the phone follows as you do, and keeps it when you save.
+- **Test.** The companion's **Test** tab lights up each control as you use it and
+  ticks it off: buttons, sticks, triggers, tilt and rumble. A line under it says
+  whether Windows is telling games the same thing.
+- **Two players.** Two phones can play at once, each as its own controller. If
+  one drops out, only its own buttons are released.
+- **Share layouts as files.** Export a `.phonepad` file from the companion, and
+  add one by choosing it or dropping it on the window.
+- **Start with Windows**, minimised, if you want it. Off by default, for your
+  account only, and no administrator prompt.
+- **A native companion for Windows on ARM**, for Snapdragon PCs (#7).
+
+### Changed
+- Opening the companion when it is already running brings its window forward
+  instead of starting a second one that cannot connect.
+- The phone asks for PCs three times in each search, not once, so one packet lost
+  on Wi-Fi no longer means "No PC found".
+- The phone repeats its request to connect if the first is lost, instead of saying
+  "The PC did not answer".
+- Re-attaching from one phone leaves the other player alone.
+
+### Fixed
+- If you had edited the Standard layout without ever choosing a layout, the app
+  opened on Racing the next time.
+
+### Known limitations
+- Two players were tested with one real phone and one simulated one.
+- The companion is still not signed, so SmartScreen warns about it and Smart App
+  Control blocks it (#7).
+
 ## [1.1.0] — 2026-11-09
 
 Update **both** the app and the companion. A phone already paired with a PC

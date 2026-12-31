@@ -18,7 +18,9 @@ import 'package:flutter/services.dart';
 import '../app_controller.dart';
 import '../core/protocol/packets.dart';
 import '../model/layout.dart';
+import '../model/motion.dart';
 import 'controller_painter.dart';
+import 'motion_panel.dart';
 import 'theme.dart';
 import 'touch_router.dart';
 
@@ -245,6 +247,45 @@ class _EditorScreenState extends State<EditorScreen> {
     });
   }
 
+  /// Tilt steering and aim belong to the layout, not to any one control.
+  Future<void> _openMotion() async {
+    _pushUndo();
+    final before = jsonEncode(_draft.motion.toJson());
+    await showDialog<void>(
+      context: context,
+      builder: (context) => Theme(
+        data: buildNightTheme(),
+        child: AlertDialog(
+          backgroundColor: kNightHi,
+          title: const Text('Motion'),
+          content: SizedBox(
+            width: 380,
+            child: SingleChildScrollView(
+              child: MotionPanel(
+                spec: _draft.motion,
+                onChanged: ({required bool done}) {},
+              ),
+            ),
+          ),
+          actions: [
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Done'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      if (jsonEncode(_draft.motion.toJson()) == before) {
+        _undoStack.removeLast();
+      } else {
+        _dirty = true;
+      }
+    });
+  }
+
   void _duplicateSelected() {
     final spec = _selected;
     if (spec == null) return;
@@ -366,6 +407,16 @@ class _EditorScreenState extends State<EditorScreen> {
                 color: _snapToGrid ? kBrand : kNightInk2,
               ),
               onPressed: () => setState(() => _snapToGrid = !_snapToGrid),
+            ),
+            IconButton(
+              tooltip: 'Motion',
+              icon: Icon(
+                Icons.screen_rotation_outlined,
+                color: _draft.motion.mode == MotionMode.off
+                    ? kNightInk2
+                    : kBrand,
+              ),
+              onPressed: _openMotion,
             ),
             IconButton(
               tooltip: 'Undo',

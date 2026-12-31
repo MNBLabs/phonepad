@@ -8,6 +8,8 @@ library;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../model/motion.dart';
+
 /// What kind of link a [LocalNetwork] is, as far as the user is concerned.
 enum NetworkKind {
   wifi('Wi-Fi'),
@@ -102,6 +104,30 @@ enum HapticKind { tick, press, release, connect, disconnect }
 
 class PhonePadPlatform {
   static const _channel = MethodChannel('dev.phonepad/platform');
+  static const _motion = EventChannel('dev.phonepad/motion');
+
+  /// Sensor readings, up to 200 a second, for as long as it is listened to.
+  ///
+  /// The one thing here on the input path, and the exception proves the rule in
+  /// ADR-001: packets still leave from Dart, but a sensor can only be read
+  /// natively, so its readings have to cross. [gyro] asks for the rate of turn
+  /// too; steering needs only gravity, and half the battery.
+  static Stream<MotionSample> motionSamples({required bool gyro}) =>
+      _motion.receiveBroadcastStream({'gyro': gyro}).map((e) {
+        final v = e as Float64List;
+        return MotionSample(
+          up: (v[0], v[1], v[2]),
+          turn: (v[3], v[4], v[5]),
+          rotation: v[6].toInt(),
+        );
+      });
+
+  /// Which kinds of motion this phone can do. Some cheap phones have no
+  /// gyroscope, which steering does not need and aiming does.
+  static Future<({bool steer, bool aim})> motionSupport() async {
+    final m = await _call<Map<Object?, Object?>>('getMotionSupport');
+    return (steer: m?['steer'] == true, aim: m?['aim'] == true);
+  }
 
   /// Every call is wrapped: a platform failure must degrade a feature, never
   /// interrupt play.

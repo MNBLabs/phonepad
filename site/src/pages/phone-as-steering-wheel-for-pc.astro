@@ -1,0 +1,143 @@
+---
+import Base from "../layouts/Base.astro";
+import AdSlot from "../components/AdSlot.astro";
+import { DOWNLOAD_APK } from "../consts";
+
+const faq = [
+  {
+    q: "Can I use my phone as a steering wheel for PC games?",
+    a: "Yes. With PhonePad, tilting an Android phone moves the left stick of a virtual Xbox controller, so any Windows game that takes a controller can be steered with it. RT and LT are the pedals.",
+  },
+  {
+    q: "Which games does it work with?",
+    a: "Games that support an Xbox controller. Games that only accept a real wheel through DirectInput force feedback will see a gamepad, not a wheel.",
+  },
+  {
+    q: "Does my phone need a gyroscope?",
+    a: "No. Steering uses gravity, which every phone's motion sensor can measure. Aiming by turning the phone does need a gyroscope.",
+  },
+  {
+    q: "Is it free?",
+    a: "Yes. PhonePad is free and open source under GPL-3.0, tilt steering included.",
+  },
+];
+const schema = {
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  mainEntity: faq.map((f) => ({
+    "@type": "Question",
+    name: f.q,
+    acceptedAnswer: { "@type": "Answer", text: f.a },
+  })),
+};
+---
+
+<Base
+  title="Use your phone as a steering wheel for PC games"
+  description="Tilt an Android phone to steer PC racing games over Wi-Fi. Free, no Bluetooth, no cable. How it works, how to set it up, and what it cannot do."
+  article
+>
+  <script type="application/ld+json" set:html={JSON.stringify(schema)} slot="head" />
+  <section>
+    <div class="wrap prose">
+      <h1 style="font-size:clamp(2rem,5vw,3rem)">
+        Your phone as a steering wheel for PC
+      </h1>
+      <p class="lede">
+        Hold the phone sideways, tilt it like a wheel, and the car turns. The
+        pedals are under your thumbs.
+      </p>
+      <figure class="shot-wide">
+        <img
+          src="/shots/game-drive.png"
+          width="960"
+          height="540"
+          alt="A van on a night road in One Bar Left, the free browser game for trying tilt steering"
+          style="image-rendering:pixelated"
+        />
+        <figcaption>
+          <a href="/play/">One Bar Left</a>, a free game in your browser for
+          trying it out.
+        </figcaption>
+      </figure>
+
+      <h2>How it works</h2>
+      <p>
+        The PhonePad app measures how far the phone is turned and sends it over
+        Wi-Fi to a small program on the PC, which moves the left stick of a
+        virtual Xbox controller. The game sees an ordinary controller, so there
+        is nothing to set up in the game.
+      </p>
+      <p>
+        It is the turn of the phone that counts, not how you hold it: upright in
+        front of you, leaning back or nearly flat in your lap all steer the same.
+      </p>
+
+      <h2>Setting it up</h2>
+      <ol>
+        <li>
+          <a href="/setup/">Install PhonePad</a> on the phone and the PC, and pair
+          them once.
+        </li>
+        <li>
+          On the phone, open <strong>Layouts</strong> and choose
+          <strong>Wheel</strong>.
+        </li>
+        <li>
+          Connect, hold the phone the way you mean to drive, and press and hold
+          <strong>Tilt</strong> at the top. That is straight ahead.
+        </li>
+        <li>Tilt to steer. RT is the throttle and LT the brake.</li>
+      </ol>
+
+      <h2>Getting it to feel right</h2>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>If</th><th>Then</th></tr></thead>
+          <tbody>
+            <tr><td>The car pulls to one side</td><td>Press and hold Tilt again, in the position you play in</td></tr>
+            <tr><td>It turns too sharply</td><td>Raise <em>Full lock</em> in the pause menu, under Motion. 45° is where it starts</td></tr>
+            <tr><td>You have to turn too far</td><td>Lower it</td></tr>
+            <tr><td>Small turns do nothing</td><td>Lower the steering deadzone in the game's own settings, if it has one</td></tr>
+            <tr><td>Menus scroll by themselves</td><td>Tap Tilt to pause steering, and again to carry on</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <AdSlot />
+
+      <h2>What it is not</h2>
+      <p>
+        It is not a wheel with force feedback, and a serious simulator will show
+        the difference. The phone rumbles, but it cannot push back against your
+        hands. Games made only for real wheels will treat it as a gamepad,
+        because that is what it is. For arcade racers and anything you would play
+        with a controller, it is a lot of fun for the price, which is nothing.
+      </p>
+
+      <h2>Driving and shooting</h2>
+      <p>
+        The <strong>Arcade</strong> layout does both: tilt steers, and while you
+        hold LB, turning the phone aims instead.
+      </p>
+
+      <h2>Questions</h2>
+      {faq.map((f) => (
+        <>
+          <h3>{f.q}</h3>
+          <p>{f.a}</p>
+        </>
+      ))}
+
+      <p style="margin-top:2rem">
+        <a class="btn btn-primary" href={DOWNLOAD_APK} rel="noopener">Download the app</a>
+        <a class="btn btn-ghost" href="/play/" style="margin-left:10px">Try the game</a>
+      </p>
+      <hr />
+      <p class="muted">
+        See also: <a href="/use-phone-as-xbox-controller/">using your phone as an
+        Xbox controller</a>.
+      </p>
+    </div>
+  </section>
+</Base>

@@ -15,6 +15,7 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'layout.dart';
+import 'motion.dart';
 
 const kLayoutFormat = 'phonepad.layout';
 const kLayoutFormatVersion = 1;
@@ -42,6 +43,7 @@ String exportLayout(ControllerLayout layout, {String? author, String? notes}) {
     'name': layout.name,
     if (author != null && author.isNotEmpty) 'author': author,
     if (notes != null && notes.isNotEmpty) 'notes': notes,
+    'motion': layout.motion.toJson(),
     'landscape': layout.landscape.map((c) => c.toJson()).toList(),
     'portrait': layout.portrait.map((c) => c.toJson()).toList(),
   };
@@ -75,17 +77,33 @@ ControllerLayout importLayout(String source) {
     );
   }
 
-  final landscape = _controls(raw['landscape']);
-  final portrait = _controls(raw['portrait']);
-  if (landscape.isEmpty && portrait.isEmpty) {
+  // A fresh id, always. Honouring the file's own id would let a shared layout
+  // silently overwrite one of the user's, which is the sort of thing that
+  // should not depend on the goodwill of whoever made the file.
+  final layout = sanitiseLayout(
+    raw,
+    id: 'imported-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}',
+  );
+  if (layout == null) {
     throw LayoutFileError('This layout has no controls in it.');
   }
+  return layout;
+}
+
+/// A layout made safe to use: every number in range, every length capped,
+/// nothing in it trusted. Null if there is nothing usable.
+///
+/// Both ways in go through here, a file and an edit made on the PC. The PC is
+/// paired and its messages are authenticated, but the companion may itself be
+/// passing on a file somebody dropped on its window.
+ControllerLayout? sanitiseLayout(Map<String, dynamic> raw, {required String id}) {
+  final landscape = _controls(raw['landscape']);
+  final portrait = _controls(raw['portrait']);
+  if (landscape.isEmpty && portrait.isEmpty) return null;
 
   return ControllerLayout(
-    // A fresh id, always. Honouring the file's own id would let a shared layout
-    // silently overwrite one of the user's, which is the sort of thing that
-    // should not depend on the goodwill of whoever made the file.
-    id: 'imported-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}',
+    id: id,
+    motion: MotionSpec.fromJson(raw['motion']),
     name: _text(raw['name'], _maxName, fallback: 'Imported layout'),
     landscape: landscape.isEmpty ? portrait.map((c) => c.copy()).toList() : landscape,
     portrait: portrait.isEmpty ? landscape.map((c) => c.copy()).toList() : portrait,
@@ -196,6 +214,9 @@ double _num(Object? raw, double lo, double hi, double fallback) {
   if (v.isNaN || v.isInfinite) return fallback;
   return math.min(hi, math.max(lo, v));
 }
+
+/// A layout's name as it may be stored. Empty if nothing printable is left.
+String cleanLayoutName(String raw) => _text(raw, _maxName, fallback: '');
 
 /// Text with control characters removed and a hard length cap.
 String _text(Object? raw, int max, {required String fallback}) {

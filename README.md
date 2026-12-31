@@ -15,12 +15,16 @@ over ordinary Wi-Fi, or over the phone's own hotspot or USB tethering when there
 is no router. No Bluetooth. Nothing to buy.
 
 [Download](https://github.com/MNBLabs/phonepad/releases/latest) ·
+[Play](https://phonepad.dynshift.com/play/) ·
 [Setup guide](https://phonepad.dynshift.com/setup/) ·
 [Troubleshooting](https://phonepad.dynshift.com/troubleshooting/)
 
 </div>
 
 ---
+
+**Hold it like a wheel and it steers.** Two phones make two players. And the
+whole controller can be rearranged from the PC while you hold it.
 
 Windows sees a real Xbox 360 pad on an XInput slot, so anything that takes a
 controller takes this: Steam, Game Pass, emulators, browser games, and **Xbox
@@ -111,18 +115,44 @@ somebody may be using.
 
 ## Customising the controller
 
-Nothing about the on-screen pad is hardcoded. **Layouts → Edit** gives you drag to
+Nothing about the on-screen pad is hardcoded. **On the PC**, open the companion's
+**Layouts** tab while the controller is open on the phone: it shows that phone's
+controller and every layout on it. Drag things about with the mouse and the phone
+follows; **Save on the phone** keeps it. You can also export a layout to a
+`.phonepad` file, or add one somebody shared.
+
+**On the phone**, **Layouts → Edit** gives you drag to
 move, resize, rotate, opacity, shape, label, show/hide, duplicate, delete,
 snap-to-grid and undo, plus per-control tuning.
 
 Each layout stores a separate arrangement for **landscape and portrait** and
-switches automatically when you rotate. Four presets ship:
+switches automatically when you rotate. Six presets ship:
 
 - **Standard** — a normal pad
 - **Racing** — larger left stick, finer steering near centre, taller analogue
   triggers, no D-pad
+- **Wheel** — tilt steering on, with large pedals under both thumbs
+- **Arcade** — tilt to steer, hold LB and turn the phone to aim, fire with RT
 - **Precision** — smaller, quicker right stick for aiming
 - **Southpaw** — sticks and D-pad swapped
+
+### Steering and aiming by moving the phone
+
+Each layout has a **Motion** setting, in the pause menu, the editor and the
+companion:
+
+- **Steering** — tilt the phone like a wheel to move the left stick. It works
+  upright or nearly flat, whichever way round the phone is. Set how far is full
+  lock. If it pulls to one side, hold the phone the way you play and press and hold
+  **Tilt** at the top of the controller: that is straight ahead from then on.
+- **Aim** — turn the phone to move the right stick, on top of your thumb. It can
+  listen all the time, or only while you hold LB, LT or the stick, so you can turn
+  the phone back without the view following.
+- **Both** — tilt steers; hold LB and turning the phone aims instead, until you
+  let go.
+
+A tilted phone is a held stick, which scrolls through menus. Tap **Tilt** at the
+top of the controller to pause it. Aim needs a gyroscope; steering does not.
 
 ### About the sticks
 
@@ -142,6 +172,30 @@ range the game actually responds to. The before-and-after curves are in
 
 If a game still feels twitchy or numb, the amount of compensation is adjustable
 per control in the layout editor.
+
+## Two players
+
+Connect a second phone the same way as the first: **Pair a phone** on the PC, then
+tap the PC on the phone. Each phone is its own controller, with its own layout,
+and player 2's phone says so. If one phone drops out, its buttons are released and
+the other player notices nothing. Two is the limit for now.
+
+## Does everything work?
+
+The companion's **Test** tab lights up each control as you press it and ticks it
+off, tilt and rumble included, and says whether Windows is reporting the same thing
+to games. If it is, and a game still ignores the controller, the problem is in the
+game: see [Xbox Cloud Gaming](#xbox-cloud-gaming) or
+[troubleshooting](https://phonepad.dynshift.com/troubleshooting/).
+
+## Try it on something
+
+[**One Bar Left**](https://phonepad.dynshift.com/play/) is a free retro game for
+finding out whether a controller works by enjoying it: hotwire a van, drive it over
+a bridge in the wind, swing across the rooftops by tilting in time with the rope,
+and shoot down what is jamming the signal. It runs in the browser, reads the pad
+through Windows like any other game, and takes a keyboard too. Choose the **Arcade**
+layout for it. The source is in [`site/src/game`](site/src/game).
 
 ## How it works
 
@@ -177,11 +231,11 @@ is in [`docs/ADR-001-architecture.md`](docs/ADR-001-architecture.md).
 
 ```powershell
 cd companion
-cargo test --workspace          # 95 tests
+cargo test --workspace          # 135 tests
 cargo build --release --workspace
 
 cd ..\phone
-flutter test                    # 99 tests
+flutter test                    # 146 tests
 flutter build apk --release --target-platform android-arm64
 ```
 
@@ -203,11 +257,10 @@ invariants worth knowing, and the pitfalls already paid for.
 
 - **A phone has one motor where a pad has two.** Game rumble reaches the phone,
   but strong and weak are combined into a single vibration.
-- **Gyro aiming is not implemented.** The protocol reserves a flag; nothing else
-  about it exists yet.
-- **One phone at a time.** Several phones as separate controllers is planned for
-  1.2; the design and the reasons it is not in 1.1 are in
-  [`docs/ADR-002-multiplayer.md`](docs/ADR-002-multiplayer.md).
+- **Two phones at most.** XInput has room for four; two is what has been tested.
+  See [`docs/ADR-002-multiplayer.md`](docs/ADR-002-multiplayer.md).
+- **The companion is not code-signed.** SmartScreen warns about it, and a PC with
+  Smart App Control on will not run it at all.
 - **ViGEmBus is end-of-life** (archived 2023). It works well and is what Parsec
   and DS4Windows use, but the backend sits behind a trait so a successor can
   replace it without touching anything else.

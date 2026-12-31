@@ -21,7 +21,8 @@ const ogImage = new URL("/og.png", Astro.site).href;
 const path = Astro.url.pathname;
 
 const nav = [
-  { href: "/whats-new/", label: "What's new" },
+  { href: "/play/", label: "Play" },
+  { href: "/whats-new/", label: "What's new", small: true },
   { href: "/setup/", label: "Setup" },
   { href: "/docs/", label: "Docs", small: true },
   { href: "/troubleshooting/", label: "Troubleshooting", small: true },
@@ -134,6 +135,8 @@ const schema = {
     <meta name="twitter:image" content={ogImage} />
 
     <script type="application/ld+json" set:html={JSON.stringify(schema)} />
+    {/* A page's own structured data. */}
+    <slot name="head" />
   </head>
 
   <body>
@@ -192,6 +195,12 @@ const schema = {
             <ul>
               <li>
                 <a href="/use-phone-as-xbox-controller/">Phone as an Xbox controller</a>
+              </li>
+              <li>
+                <a href="/phone-as-steering-wheel-for-pc/">Phone as a steering wheel</a>
+              </li>
+              <li>
+                <a href="/play/">Test a controller by playing</a>
               </li>
               <li>
                 <a href="/xbox-cloud-gaming-phone-controller/">Xbox Cloud Gaming</a>

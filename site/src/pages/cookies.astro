@@ -20,7 +20,8 @@ const ads = Boolean(ADSENSE_CLIENT);
       </p>
       <p>
         The site sets no cookies of its own. It keeps one entry in local storage
-        to remember your privacy choice.
+        to remember your privacy choice, and one for your scores if you play the
+        game.
         {(analytics || ads) && " Every cookie below is set by Google, and only when the conditions in the last column are met."}
         Change your answer at any time with <strong>Privacy settings</strong> in the footer.
       </p>
@@ -37,6 +38,13 @@ const ads = Boolean(ADSENSE_CLIENT);
               <td>Remembers your analytics choice. Never sent to a server.</td>
               <td>Until cleared; asked again after 12 months</td>
               <td>When you answer</td>
+            </tr>
+            <tr>
+              <td><code>one-bar-left</code> (local storage)</td>
+              <td>This site</td>
+              <td>Best scores and settings of the game at /play/. Never sent to a server.</td>
+              <td>Until cleared, here or in the game's options</td>
+              <td>When you open the game</td>
             </tr>
             {ads && (
               <tr>

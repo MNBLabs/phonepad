@@ -11,7 +11,7 @@ import { DOWNLOAD_APK, REPO, MEASURED, VERSION_SHORT } from "../consts";
       <div class="hero-copy">
         <a class="release-pill" href="/whats-new/">
           <span class="release-tag">New in {VERSION_SHORT}</span>
-          <span>Hotspot and USB tethering</span>
+          <span>Tilt steering, two players, and a game</span>
           <span aria-hidden="true">→</span>
         </a>
         <h1>No controller?<br />Use your phone.</h1>
@@ -77,6 +77,13 @@ import { DOWNLOAD_APK, REPO, MEASURED, VERSION_SHORT } from "../consts";
           </p>
         </li>
         <li>
+          <h3>Two players, two phones</h3>
+          <p>
+            Each phone is its own controller. If one drops out, only its own
+            buttons are released and the other player carries on.
+          </p>
+        </li>
+        <li>
           <h3>No router needed</h3>
           <p>
             Turn on the phone's hotspot and connect the PC to it, or plug in and
@@ -94,6 +101,54 @@ import { DOWNLOAD_APK, REPO, MEASURED, VERSION_SHORT } from "../consts";
           </p>
         </li>
       </ul>
+    </div>
+  </section>
+
+  <section style="padding-top:0">
+    <div class="wrap">
+      <h2 style="margin-top:0">Hold it like a wheel and it steers</h2>
+      <p class="lede">
+        Tilt the phone to steer, and turn it to aim. Any racing game that takes a
+        controller takes this, because all it sees is the stick moving.
+      </p>
+      <figure class="shot-wide">
+        <img
+          src="/shots/controller-arcade.jpg"
+          width="1200"
+          height="554"
+          alt="The Arcade layout on the phone: a wide LB and a tall RT under the thumbs, and a Tilt indicator at the top"
+          loading="lazy"
+        />
+        <figcaption>
+          The Arcade layout. Tilt steers; hold LB and the phone aims instead.
+          <a href="/phone-as-steering-wheel-for-pc/">How steering works</a>.
+        </figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section style="padding-top:0">
+    <div class="wrap">
+      <h2 style="margin-top:0">Try it on this</h2>
+      <p class="lede">
+        One Bar Left is a free retro game, made to find out whether a controller
+        works by enjoying it. Drive, swing across the rooftops, and shoot down
+        what is jamming the signal. It runs in your browser, and a keyboard will
+        do until the phone is set up.
+      </p>
+      <a href="/play/" class="shot-wide" style="display:block">
+        <img
+          src="/shots/game-gap.png"
+          width="960"
+          height="540"
+          alt="One Bar Left: a pixel-art courier swinging on a rope between dark city rooftops, following a trail of data"
+          loading="lazy"
+          style="image-rendering:pixelated"
+        />
+      </a>
+      <p style="margin-top:1.4rem">
+        <a class="btn btn-primary" href="/play/">Play One Bar Left</a>
+      </p>
     </div>
   </section>
 
@@ -237,11 +292,28 @@ import { DOWNLOAD_APK, REPO, MEASURED, VERSION_SHORT } from "../consts";
           you rotate the phone.
         </p>
         <p class="muted">
-          Four presets ship: <strong>Standard</strong>, <strong>Racing</strong>
+          Do it on the phone, or <strong>on the PC while you hold the phone</strong>:
+          the companion shows your phone's own controller and every layout on it,
+          and the phone follows as you drag. Layouts can be shared as files.
+        </p>
+        <p class="muted">
+          Six presets ship: <strong>Standard</strong>, <strong>Racing</strong>
           with a larger left stick and analogue triggers,
-          <strong>Precision</strong> for aiming, and <strong>Southpaw</strong>.
+          <strong>Wheel</strong> for tilt steering, <strong>Arcade</strong> for
+          steering and aiming, <strong>Precision</strong>, and
+          <strong>Southpaw</strong>.
         </p>
       </div>
+      <figure class="shot-wide">
+        <img
+          src="/shots/companion-layouts.jpg"
+          width="1040"
+          height="760"
+          alt="The companion's Layouts tab: every layout on the phone in a list, the phone's controller in the middle, and its settings beside it"
+          loading="lazy"
+        />
+        <figcaption>The companion on Windows. The phone shows each change as you make it.</figcaption>
+      </figure>
     </div>
   </section>
 
@@ -372,16 +444,6 @@ import { DOWNLOAD_APK, REPO, MEASURED, VERSION_SHORT } from "../consts";
 
   .tint {
     background: var(--sunken);
-  }
-
-  .shot-wide {
-    margin: 2.4rem 0 0;
-  }
-  .shot-wide img {
-    width: 100%;
-    height: auto;
-    border-radius: var(--r-l);
-    display: block;
   }
 
   .shots {

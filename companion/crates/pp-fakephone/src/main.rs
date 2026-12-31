@@ -6,6 +6,8 @@
 //!   cargo run -p pp-fakephone -- --host 127.0.0.1 --code 123456
 //!   cargo run -p pp-fakephone -- --rate 250 --seconds 30
 //!   cargo run -p pp-fakephone -- --die-after 5    # stop sending, to watch the watchdog
+//!   cargo run -p pp-fakephone -- --player 2       # a second phone, beside the first
+//!   cargo run -p pp-fakephone -- --library lib.json  # layouts for the Layouts tab
 //!
 //! The pairing token is cached in the system temp dir so repeated runs do not
 //! need a fresh code.
@@ -25,6 +27,11 @@ struct Args {
     rate: u32,
     seconds: u64,
     die_after: Option<u64>,
+    player: u8,
+    /// A library document to describe itself with, as the app sends it.
+    library: Option<String>,
+    /// Drive the left stick as tilt, with the packet's motion flag set.
+    tilt: bool,
 }
 
 fn parse_args() -> Args {
@@ -34,6 +41,9 @@ fn parse_args() -> Args {
         rate: 250,
         seconds: 20,
         die_after: None,
+        player: 1,
+        library: None,
+        tilt: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -60,6 +70,15 @@ fn parse_args() -> Args {
                 a.die_after = next(i).parse().ok();
                 i += 1;
             }
+            "--player" => {
+                a.player = next(i).parse().unwrap_or(1);
+                i += 1;
+            }
+            "--library" => {
+                a.library = Some(next(i));
+                i += 1;
+            }
+            "--tilt" => a.tilt = true,
             "--help" | "-h" => {
                 println!(
                     "pp-fakephone — drive a PhonePad companion without an Android device\n\n\
@@ -67,7 +86,10 @@ fn parse_args() -> Args {
                      --code <123456>    pairing code, if not already paired\n\
                      --rate <hz>        input packets per second (default 250)\n\
                      --seconds <n>      how long to run (default 20)\n\
-                     --die-after <n>    go silent after n seconds, to watch the watchdog"
+                     --die-after <n>    go silent after n seconds, to watch the watchdog\n\
+                     --player <n>       be the nth simulated phone (default 1)\n\
+                     --library <file>   describe these layouts to the companion\n\
+                     --tilt             steer with the motion flag set"
                 );
                 std::process::exit(0);
             }
@@ -78,14 +100,29 @@ fn parse_args() -> Args {
     a
 }
 
-const DEVICE_ID: DeviceId = *b"pp-fakephone-01\0";
-
-fn token_cache() -> std::path::PathBuf {
-    std::env::temp_dir().join("phonepad-fakephone-token.hex")
+/// One identity per simulated phone, so two can be paired at once.
+fn device_id(player: u8) -> DeviceId {
+    let mut id = *b"pp-fakephone-01\0";
+    id[14] = b'0' + player % 10;
+    id
 }
 
-fn load_token() -> Option<Token> {
-    let text = std::fs::read_to_string(token_cache()).ok()?;
+fn device_name(player: u8) -> String {
+    match player {
+        1 => "pp-fakephone".to_string(),
+        n => format!("pp-fakephone {n}"),
+    }
+}
+
+fn token_cache(player: u8) -> std::path::PathBuf {
+    std::env::temp_dir().join(match player {
+        1 => "phonepad-fakephone-token.hex".to_string(),
+        n => format!("phonepad-fakephone-token-{n}.hex"),
+    })
+}
+
+fn load_token(player: u8) -> Option<Token> {
+    let text = std::fs::read_to_string(token_cache(player)).ok()?;
     let text = text.trim();
     if text.len() != 64 {
         return None;
@@ -97,9 +134,9 @@ fn load_token() -> Option<Token> {
     Some(out)
 }
 
-fn save_token(t: &Token) {
+fn save_token(player: u8, t: &Token) {
     let hex: String = t.iter().map(|b| format!("{b:02x}")).collect();
-    if let Err(e) = std::fs::write(token_cache(), hex) {
+    if let Err(e) = std::fs::write(token_cache(player), hex) {
         eprintln!("warning: could not cache the pairing token: {e}");
     }
 }
@@ -144,9 +181,9 @@ fn run() -> Result<(), String> {
 
     println!("Looking for a PhonePad companion via {target}...");
     let req = DiscoverReq {
-        device_id: DEVICE_ID,
+        device_id: device_id(args.player),
         nonce: 0xF00D_BEEF,
-        name: "pp-fakephone".to_string(),
+        name: device_name(args.player),
     };
     sock.send_to(&encode_discover_req(&req), target)
         .map_err(|e| format!("discovery send failed: {e}"))?;
@@ -165,7 +202,7 @@ fn run() -> Result<(), String> {
     let input_addr = SocketAddr::new(server_addr.ip(), resp.input_port);
 
     // --- pairing -------------------------------------------------------------
-    let token = match (resp.already_paired, load_token()) {
+    let token = match (resp.already_paired, load_token(args.player)) {
         (true, Some(t)) => {
             println!("Already paired; reusing the cached token.");
             t
@@ -189,8 +226,8 @@ fn run() -> Result<(), String> {
                     line.trim().to_string()
                 }
             };
-            let t = pair(&sock, discovery_addr, &code)?;
-            save_token(&t);
+            let t = pair(&sock, discovery_addr, &code, args.player)?;
+            save_token(args.player, &t);
             println!("Paired.");
             t
         }
@@ -199,7 +236,7 @@ fn run() -> Result<(), String> {
     // --- session -------------------------------------------------------------
     let client_nonce = crypto::random_bytes::<16>();
     let sreq = SessionReq {
-        device_id: DEVICE_ID,
+        device_id: device_id(args.player),
         client_nonce,
     };
     let mut out = [0u8; SESSION_REQ_LEN];
@@ -235,6 +272,17 @@ fn run() -> Result<(), String> {
     let mut feedback_seen = 0u64;
     let mut last_report = Instant::now();
     let mut sent_this_second = 0u32;
+
+    let mut layouts_out = match &args.library {
+        Some(path) => {
+            let doc = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+            Some(transfer::Outgoing::new(1, doc, 0).ok_or("that library is empty or too large")?)
+        }
+        None => None,
+    };
+    let mut layouts_in = transfer::Incoming::default();
+    let mut layouts_wanted = false;
+    let mut rumble = (0u8, 0u8);
 
     println!(
         "Driving the controller at {} Hz. Open joy.cpl to watch.",
@@ -281,6 +329,8 @@ fn run() -> Result<(), String> {
                 buttons::DPAD_LEFT,
                 buttons::START,
                 buttons::BACK,
+                buttons::LS,
+                buttons::RS,
             ];
 
             let packet = InputPacket {
@@ -288,7 +338,7 @@ fn run() -> Result<(), String> {
                 seq,
                 client_time_ms: elapsed.as_millis() as u32,
                 rtt_us,
-                flags: 0,
+                flags: if args.tilt { INPUT_FLAG_MOTION } else { 0 },
                 state: ControllerState {
                     buttons: cycle[(t as usize) % cycle.len()],
                     lx: (c * amp) as i16,
@@ -307,10 +357,20 @@ fn run() -> Result<(), String> {
         }
 
         // Drain any feedback and turn the echo into a real RTT measurement.
-        let mut rbuf = [0u8; 256];
+        let mut rbuf = [0u8; 1500];
+        let now_ms = start.elapsed().as_millis() as u64;
         while let Ok((n, _)) = sock.recv_from(&mut rbuf) {
-            if let Ok(fb) = decode_feedback(&rbuf[..n], &session_key) {
+            let raw = &rbuf[..n];
+            if let Ok(fb) = decode_feedback(raw, &session_key) {
                 feedback_seen += 1;
+                layouts_wanted |= fb.features & FEATURE_LAYOUTS != 0;
+                if (fb.rumble_large, fb.rumble_small) != rumble {
+                    rumble = (fb.rumble_large, fb.rumble_small);
+                    println!(
+                        "  rumble {} / {} (player {})",
+                        rumble.0, rumble.1, fb.player
+                    );
+                }
                 // Only a *new* echo says anything about the current round trip.
                 // Re-measuring against a stale echo makes RTT climb forever
                 // once the phone stops sending, which is a lie, not a reading.
@@ -319,6 +379,53 @@ fn run() -> Result<(), String> {
                     let now_ms = start.elapsed().as_millis() as u32;
                     rtt_us = now_ms.saturating_sub(fb.echo_client_time_ms) * 1000;
                 }
+            } else if let Ok(a) = decode_layout_ack(raw, &session_key) {
+                if let Some(out) = layouts_out.as_mut() {
+                    out.on_ack(a.transfer_id, a.next, a.beyond, now_ms);
+                }
+            } else if let Ok(p) = decode_layout_part(raw, &session_key) {
+                let (next, beyond) =
+                    match layouts_in.on_part(p.transfer_id, p.index, p.count, p.payload) {
+                        transfer::Received::Ignored => continue,
+                        transfer::Received::Ack(n, b) => (n, b),
+                        transfer::Received::Complete(n, doc) => {
+                            let text = String::from_utf8_lossy(&doc);
+
+                            let op = ["preview", "save", "add", "activate", "revert", "rename"]
+                                .into_iter()
+                                .find(|o| text.contains(&format!("\"op\":\"{o}\"")))
+                                .unwrap_or("something unknown");
+                            println!("  the PC asked to {op} ({} bytes)", doc.len());
+                            (n, 0)
+                        }
+                    };
+                let ack = encode_layout_ack(
+                    &LayoutAck {
+                        from_pc: false,
+                        session_id: sresp.session_id,
+                        transfer_id: p.transfer_id,
+                        next,
+                        beyond,
+                    },
+                    &session_key,
+                );
+                let _ = sock.send_to(&ack, input_addr);
+            }
+        }
+        if let (true, Some(out)) = (layouts_wanted, layouts_out.as_mut()) {
+            for index in out.poll(now_ms) {
+                let part = encode_layout_part(
+                    &LayoutPart {
+                        from_pc: false,
+                        session_id: sresp.session_id,
+                        transfer_id: out.id(),
+                        index,
+                        count: out.count(),
+                        payload: out.part(index),
+                    },
+                    &session_key,
+                );
+                let _ = sock.send_to(&part, input_addr);
             }
         }
 
@@ -355,12 +462,12 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn pair(sock: &UdpSocket, addr: SocketAddr, code: &str) -> Result<Token, String> {
+fn pair(sock: &UdpSocket, addr: SocketAddr, code: &str, player: u8) -> Result<Token, String> {
     let keys = PairingKeys::generate();
     let req = PairReq {
-        device_id: DEVICE_ID,
+        device_id: device_id(player),
         client_pub: keys.public,
-        name: "pp-fakephone".to_string(),
+        name: device_name(player),
         commit_scheme: true,
     };
     sock.send_to(&encode_pair_req(&req), addr)
@@ -376,11 +483,11 @@ fn pair(sock: &UdpSocket, addr: SocketAddr, code: &str) -> Result<Token, String>
         return Err("the companion is PhonePad 1.0; update it to pair".into());
     }
 
-    let secrets = keys.agree(&resp.server_pub, &DEVICE_ID);
+    let secrets = keys.agree(&resp.server_pub, &device_id(player));
     let client_confirm = secrets.client_confirm(&keys.public, &resp.server_pub, code);
     let nonce = random_bytes::<16>();
     let commit = PairCommit {
-        device_id: DEVICE_ID,
+        device_id: device_id(player),
         client_commit: client_commitment(&client_confirm, &nonce),
     };
     sock.send_to(&encode_pair_commit(&commit), addr)
@@ -408,7 +515,7 @@ fn pair(sock: &UdpSocket, addr: SocketAddr, code: &str) -> Result<Token, String>
     }
 
     let confirm = PairConfirm {
-        device_id: DEVICE_ID,
+        device_id: device_id(player),
         client_confirm,
         client_nonce: nonce,
     };

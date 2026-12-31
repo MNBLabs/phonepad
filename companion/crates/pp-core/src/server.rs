@@ -1,11 +1,12 @@
-//! The companion core: two UDP threads, one active session, one watchdog.
+//! The companion core: two UDP threads, up to [`MAX_PLAYERS`] sessions, and a
+//! watchdog over each.
 //!
 //! Deliberately has no async runtime. The input path is a plain blocking socket
 //! on a dedicated OS thread with a short read timeout, which keeps the hot path
 //! to `recv_from -> verify -> decode -> apply` and gives the watchdog a
 //! guaranteed tick even while packets are pouring in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,9 +18,11 @@ use std::time::{Duration, Instant};
 use pp_protocol::crypto::{
     client_commitment, ct_eq32, generate_pairing_code, random_bytes, server_commitment, PairingKeys,
 };
+use pp_protocol::transfer::{Incoming, Outgoing, Received};
 use pp_protocol::*;
 
 use crate::backend::{self, BackendKind, VirtualPad};
+use crate::layout::Library;
 use crate::log::{Level, Log};
 use crate::stats::{RateTracker, Stats};
 use crate::store::{self, Config};
@@ -49,6 +52,9 @@ const MAX_PENDING_PAIRS: usize = 8;
 /// does it straight away; this only bounds how long an abandoned attempt lingers.
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 
+/// How long the companion's rumble test buzzes the phone.
+pub const RUMBLE_TEST: Duration = Duration::from_millis(900);
+
 const INPUT_READ_TIMEOUT: Duration = Duration::from_millis(15);
 const DISCOVERY_READ_TIMEOUT: Duration = Duration::from_millis(200);
 const REL: Ordering = Ordering::Relaxed;
@@ -62,13 +68,64 @@ pub struct Status {
     pub backend_ready: bool,
     pub backend_error: Option<String>,
     pub user_index: Option<u32>,
-    pub active_device_name: Option<String>,
-    pub active_device_addr: Option<String>,
     pub discovery_bound: Option<String>,
     /// Who sent the most recent discovery probe, and from where.
     pub last_discovery: Option<String>,
     pub input_bound: Option<String>,
     pub bind_error: Option<String>,
+}
+
+/// Everything a player has reached since [`Seen`] was last cleared. The window
+/// looks 60 times a second and a tap can be shorter than that, so the input
+/// thread remembers what happened in between.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Seen {
+    pub buttons: u16,
+    /// Extremes of lx, ly, rx, ry.
+    pub min: [i16; 4],
+    pub max: [i16; 4],
+    pub lt: u8,
+    pub rt: u8,
+    /// How far each way lx, then rx, went while motion was contributing. Kept
+    /// apart because a layout can steer with one and aim with the other.
+    pub motion: [(i16, i16); 2],
+}
+
+/// What one player is doing right now, for the window to read.
+#[derive(Debug, Clone, Default)]
+pub struct PlayerLive {
+    pub connected: bool,
+    pub name: String,
+    pub addr: String,
+    /// The XInput slot Windows gave this pad.
+    pub user_index: Option<u32>,
+    pub state: ControllerState,
+    /// Tilt or gyro is part of `state`.
+    pub motion: bool,
+    pub seen: Seen,
+}
+
+impl PlayerLive {
+    fn record(&mut self, state: &ControllerState, motion: bool) {
+        self.state = *state;
+        self.motion = motion;
+        let seen = &mut self.seen;
+        seen.buttons |= state.buttons;
+        for (i, v) in [state.lx, state.ly, state.rx, state.ry]
+            .into_iter()
+            .enumerate()
+        {
+            seen.min[i] = seen.min[i].min(v);
+            seen.max[i] = seen.max[i].max(v);
+        }
+        seen.lt = seen.lt.max(state.lt);
+        seen.rt = seen.rt.max(state.rt);
+        if motion {
+            for (reach, v) in seen.motion.iter_mut().zip([state.lx, state.rx]) {
+                *reach = (reach.0.min(v), reach.1.max(v));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +237,11 @@ pub struct Shared {
     pub status: Mutex<Status>,
     pub log: Mutex<Log>,
     pub pairing: Mutex<PairingState>,
+    /// One per player, in player order.
+    pub live: [Mutex<PlayerLive>; MAX_PLAYERS],
+    /// The layouts on each player's phone, as it last described them. Kept
+    /// after the phone goes, so the window can still show them.
+    pub libraries: Mutex<[Option<Library>; MAX_PLAYERS]>,
     /// Optional CSV capture of accepted input, for tuning the phone's controls.
     pub trace: crate::trace::Trace,
     running: AtomicBool,
@@ -202,6 +264,24 @@ impl Shared {
         }
     }
 
+    fn with_live(&self, player: usize, f: impl FnOnce(&mut PlayerLive)) {
+        if let Ok(mut l) = self.live[player].lock() {
+            f(&mut l);
+        }
+    }
+
+    pub fn player(&self, player: usize) -> PlayerLive {
+        self.live[player]
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
+    }
+
+    /// Forget what a player has pressed so far, to start a test run.
+    pub fn clear_seen(&self, player: usize) {
+        self.with_live(player, |l| l.seen = Seen::default());
+    }
+
     pub fn status_snapshot(&self) -> Status {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
@@ -218,7 +298,16 @@ impl Shared {
 #[derive(Debug)]
 pub enum Command {
     SetBackend(BackendKind),
-    DisconnectSession,
+    DisconnectPlayer(usize),
+    /// Buzz this player's phone for [`RUMBLE_TEST`], to prove rumble arrives.
+    TestRumble(usize),
+    /// Send a layout document to a player's phone. See `layout.rs`.
+    SendLayout {
+        player: usize,
+        document: Vec<u8>,
+        /// A step in a drag: worthless once there is a newer one.
+        preview: bool,
+    },
     /// Unplug the virtual pad and plug it straight back in.
     ///
     /// Some clients bind a controller to a session only when they observe it
@@ -261,6 +350,8 @@ impl Core {
             status: Mutex::new(Status::default()),
             log: Mutex::new(Log::default()),
             pairing: Mutex::new(PairingState::default()),
+            live: Default::default(),
+            libraries: Mutex::default(),
             trace: crate::trace::Trace::default(),
             running: AtomicBool::new(true),
         });
@@ -286,11 +377,21 @@ impl Core {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let mut threads = Vec::new();
 
+        // Ends by itself when the input thread drops the sending half.
+        let (documents, inbox) = mpsc::channel();
+        threads.push({
+            let shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("pp-layouts".into())
+                .spawn(move || layout_thread(shared, inbox))
+                .expect("spawn layout thread")
+        });
+
         threads.push({
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("pp-input".into())
-                .spawn(move || input_thread(shared, cmd_rx, input_port, backend_kind))
+                .spawn(move || input_thread(shared, cmd_rx, input_port, backend_kind, documents))
                 .expect("spawn input thread")
         });
 
@@ -324,6 +425,15 @@ impl Core {
 
 // --- input thread ------------------------------------------------------------
 
+/// How many phones can play at once. XInput has four slots; two is what has
+/// been built and tested. See docs/ADR-002-multiplayer.md.
+pub const MAX_PLAYERS: usize = 2;
+
+/// How long a second player's pad stays plugged in after their phone goes, so
+/// a dropped connection does not read as "controller disconnected" in the game.
+/// The first pad is never unplugged: games expect to find it at start-up.
+const PAD_LINGER: Duration = Duration::from_secs(60);
+
 struct Session {
     id: u32,
     key: SessionKey,
@@ -338,6 +448,74 @@ struct Session {
     /// Highest control sequence accepted. Counted separately from input
     /// sequences so the two streams cannot invalidate each other.
     last_control_seq: u32,
+    /// The request that opened this session, and what it was told. See
+    /// [`Engine::repeated_request`].
+    opened_by: [u8; 16],
+    answer: [u8; SESSION_RESP_LEN],
+
+    // Layout documents. A third stream with its own counters, in each direction.
+    layout_in: Incoming,
+    layout_out: Option<Outgoing>,
+    /// Waiting for `layout_out` to finish. `true` marks a preview, which a
+    /// newer preview replaces.
+    layout_queue: VecDeque<(bool, Vec<u8>)>,
+    next_transfer: u32,
+}
+
+/// One player's place: a virtual pad, and the phone driving it if there is one.
+///
+/// Everything the watchdog guarantees is held per slot. One phone dying must
+/// release exactly its own controls and nobody else's.
+#[derive(Default)]
+struct Slot {
+    pad: Option<Box<dyn VirtualPad>>,
+    session: Option<Session>,
+    /// Bumped whenever the pad is asked for or thrown away, so a pad that
+    /// finishes plugging in after the decision changed is recognised as stale.
+    generation: u32,
+    plugging: bool,
+    /// Set while the pad is deliberately unplugged mid-re-attach.
+    replug_at: Option<Instant>,
+    /// Who had this place last, so a reconnecting phone gets its own pad back.
+    last_device: Option<DeviceId>,
+    vacant_since: Option<Instant>,
+    /// The companion's "make the phone buzz" test, overriding the game.
+    rumble_test_until: Option<Instant>,
+}
+
+struct PlugJob {
+    slot: usize,
+    generation: u32,
+    kind: BackendKind,
+}
+
+struct PlugDone {
+    slot: usize,
+    generation: u32,
+    result: Result<(Box<dyn VirtualPad>, Option<u32>), String>,
+}
+
+/// Plugs pads in, one at a time and in order.
+///
+/// Waiting for Windows to finish a plug-in takes long enough to matter: done on
+/// the input thread, player 2 arriving would freeze player 1 mid-corner. In
+/// order, because Windows hands out the lowest free XInput slot and two pads
+/// arriving together could otherwise swap players.
+fn plug_thread(jobs: Receiver<PlugJob>, done: Sender<PlugDone>) {
+    while let Ok(job) = jobs.recv() {
+        let result = backend::create(job.kind).map(|mut pad| {
+            let index = pad.user_index();
+            (pad, index)
+        });
+        let sent = done.send(PlugDone {
+            slot: job.slot,
+            generation: job.generation,
+            result,
+        });
+        if sent.is_err() {
+            return;
+        }
+    }
 }
 
 fn bind_udp(port: u16, timeout: Duration) -> Result<UdpSocket, String> {
@@ -354,45 +532,29 @@ fn bind_udp(port: u16, timeout: Duration) -> Result<UdpSocket, String> {
     Ok(sock)
 }
 
-fn install_backend(shared: &Shared, kind: BackendKind) -> Option<Box<dyn VirtualPad>> {
-    match backend::create(kind) {
-        Ok(mut pad) => {
-            let index = pad.user_index();
-            shared.set_status(|s| {
-                s.backend_kind = Some(kind);
-                s.backend_label = kind.label().to_string();
-                s.backend_ready = true;
-                s.backend_error = None;
-                s.user_index = index;
-            });
-            match index {
-                Some(i) => shared.log(
-                    Level::Info,
-                    format!("{} ready on XInput slot {i}", kind.label()),
-                ),
-                None => shared.log(Level::Info, format!("{} ready", kind.label())),
-            }
-            Some(pad)
-        }
-        Err(e) => {
-            shared.set_status(|s| {
-                s.backend_kind = Some(kind);
-                s.backend_label = kind.label().to_string();
-                s.backend_ready = false;
-                s.backend_error = Some(e.clone());
-                s.user_index = None;
-            });
-            shared.log(Level::Error, e);
-            None
-        }
-    }
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
+
+/// Windows reports a datagram larger than the buffer as an error rather than
+/// truncating it. Nothing PhonePad sends is that big.
+fn is_oversized(e: &std::io::Error) -> bool {
+    const WSAEMSGSIZE: i32 = 10040;
+    e.raw_os_error() == Some(WSAEMSGSIZE)
+}
+
+/// How long the pad stays unplugged during a re-attach.
+///
+/// The gap has to be real: without it the host coalesces the removal and the
+/// arrival into no change at all, and the arrival event is the entire point.
+const REATTACH_GAP: Duration = Duration::from_millis(400);
 
 fn input_thread(
     shared: Arc<Shared>,
     cmd_rx: Receiver<Command>,
     port: u16,
     initial_backend: BackendKind,
+    documents: Sender<(usize, Vec<u8>)>,
 ) {
     let sock = match bind_udp(port, INPUT_READ_TIMEOUT) {
         Ok(s) => {
@@ -411,538 +573,860 @@ fn input_thread(
         }
     };
 
-    let mut pad = install_backend(&shared, initial_backend);
+    let (plug_tx, plug_jobs) = mpsc::channel();
+    let (plug_done, plugged) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("pp-plug".into())
+        .spawn(move || plug_thread(plug_jobs, plug_done))
+        .expect("spawn plug thread");
 
-    // Set while the pad is deliberately unplugged mid-re-attach; the loop plugs
-    // it back in when this passes. See `begin_reattach`.
-    let mut reattach_at: Option<Instant> = None;
-    let mut cloud = crate::cloud::CloudWatch::default();
-    let mut session: Option<Session> = None;
-    let mut buf = [0u8; 256];
-    let mut last_feedback = Instant::now();
+    let mut engine = Engine {
+        shared,
+        sock,
+        slots: Default::default(),
+        backend: initial_backend,
+        plug_tx,
+        plugged,
+        documents,
+        started: Instant::now(),
+        last_feedback: Instant::now(),
+        cloud: crate::cloud::CloudWatch::default(),
+    };
+    engine.install_first_pad();
+    engine.run(cmd_rx);
+}
 
-    while shared.is_running() {
-        // --- commands from the UI -----------------------------------------
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(Command::Shutdown) => {
-                    finish_session(&shared, &mut session, &mut pad, "shutting down");
-                    return;
-                }
-                Ok(Command::DisconnectSession) => {
-                    finish_session(&shared, &mut session, &mut pad, "disconnected from the PC");
-                }
-                Ok(Command::ReattachPad) => {
-                    reattach_at = begin_reattach(&shared, &mut pad, "companion window");
-                }
-                Ok(Command::SetBackend(kind)) => {
-                    finish_session(&shared, &mut session, &mut pad, "backend changed");
-                    // Drop the old one first: two ViGEm targets would otherwise
-                    // briefly coexist and Windows would show two controllers.
-                    drop(pad.take());
-                    pad = install_backend(&shared, kind);
-                    if let Ok(mut c) = shared.config.lock() {
-                        c.backend = kind;
-                        shared.persist(&c);
+/// The input loop's state. Lives on one thread and is never shared: what the
+/// window sees is published into [`Shared`].
+struct Engine {
+    shared: Arc<Shared>,
+    sock: UdpSocket,
+    slots: [Slot; MAX_PLAYERS],
+    backend: BackendKind,
+    plug_tx: Sender<PlugJob>,
+    plugged: Receiver<PlugDone>,
+    /// Finished layout documents, for the thread that parses them.
+    documents: Sender<(usize, Vec<u8>)>,
+    started: Instant,
+    last_feedback: Instant,
+    cloud: crate::cloud::CloudWatch,
+}
+
+impl Engine {
+    fn run(&mut self, cmd_rx: Receiver<Command>) {
+        let mut buf = [0u8; 1500];
+        while self.shared.is_running() {
+            loop {
+                match cmd_rx.try_recv() {
+                    Ok(Command::Shutdown) => {
+                        self.finish_all("shutting down");
+                        return;
                     }
+                    Ok(cmd) => self.command(cmd),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return,
                 }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+            }
+
+            self.watch_for_cloud_clients();
+            self.settle_pads();
+
+            match self.sock.recv_from(&mut buf) {
+                Ok((n, from)) => self.datagram(&buf[..n], from),
+                Err(e) if is_timeout(&e) => {}
+                Err(e) if is_oversized(&e) => {
+                    self.count(|c| &c.rejected_malformed);
+                }
+                Err(e) => self
+                    .shared
+                    .log(Level::Warn, format!("input socket recv failed: {e}")),
+            }
+
+            // The watchdog runs every iteration, including while packets are
+            // flowing, so a stall is caught within one loop rather than one
+            // timeout; and for every slot, so one busy phone cannot hide
+            // another that has gone quiet.
+            let now = Instant::now();
+            for i in 0..MAX_PLAYERS {
+                self.watchdog(i, now);
+            }
+            self.pump_layouts();
+            if now.duration_since(self.last_feedback) >= FEEDBACK_EVERY {
+                self.last_feedback = now;
+                for i in 0..MAX_PLAYERS {
+                    self.feedback(i, now);
+                }
             }
         }
+        self.finish_all("core stopped");
+    }
 
-        // --- a cloud client just started ------------------------------------
-        // Only while a phone is actually connected: re-attaching a pad nobody
-        // is driving achieves nothing and only risks disturbing another one.
-        if session.is_some() {
-            let want = shared
-                .config
-                .lock()
-                .map(|c| c.auto_reattach)
-                .unwrap_or(false);
-            if cloud.poll(Instant::now(), want) {
-                let who = cloud.any_seen().unwrap_or("a cloud client").to_string();
-                reattach_at = begin_reattach(&shared, &mut pad, &format!("{who} starting"));
+    fn count(&self, which: impl Fn(&crate::stats::Counters) -> &std::sync::atomic::AtomicU64) {
+        which(&self.shared.stats.counters).fetch_add(1, REL);
+    }
+
+    fn any_session(&self) -> bool {
+        self.slots.iter().any(|s| s.session.is_some())
+    }
+
+    fn slot_of(&self, session_id: Option<u32>) -> Option<usize> {
+        let id = session_id?;
+        self.slots
+            .iter()
+            .position(|s| s.session.as_ref().is_some_and(|s| s.id == id))
+    }
+
+    fn command(&mut self, cmd: Command) {
+        match cmd {
+            Command::Shutdown => {}
+            Command::DisconnectPlayer(i) => {
+                if i < MAX_PLAYERS {
+                    self.finish_session(i, "disconnected from the PC");
+                }
+            }
+            Command::ReattachPad => self.begin_reattach_all("companion window"),
+            Command::SetBackend(kind) => {
+                self.finish_all("backend changed");
+                // Drop the old ones first: two ViGEm targets would otherwise
+                // briefly coexist and Windows would show two controllers.
+                for i in 0..MAX_PLAYERS {
+                    self.unplug(i);
+                }
+                self.backend = kind;
+                self.install_first_pad();
+                if let Ok(mut c) = self.shared.config.lock() {
+                    c.backend = kind;
+                    self.shared.persist(&c);
+                }
+            }
+            Command::TestRumble(i) => {
+                if let Some(s) = self.slots.get_mut(i) {
+                    s.rumble_test_until = Some(Instant::now() + RUMBLE_TEST);
+                }
+            }
+            Command::SendLayout {
+                player,
+                document,
+                preview,
+            } => {
+                let session = self.slots.get_mut(player).and_then(|s| s.session.as_mut());
+                if let Some(s) = session {
+                    // Only the newest preview matters. Anything else in the
+                    // queue (a save, a switch) is kept, and kept in order.
+                    if preview && s.layout_queue.back().is_some_and(|(p, _)| *p) {
+                        s.layout_queue.pop_back();
+                    }
+                    s.layout_queue.push_back((preview, document));
+                }
             }
         }
+    }
 
-        // --- finish a re-attach whose gap has elapsed ------------------------
-        if let Some(at) = reattach_at {
-            if Instant::now() >= at {
-                reattach_at = None;
-                finish_reattach(&shared, &mut pad, &mut session);
-            }
-        }
+    // --- pads -----------------------------------------------------------------
 
-        // --- receive --------------------------------------------------------
-        match sock.recv_from(&mut buf) {
-            Ok((n, from)) => handle_input_datagram(
-                &shared,
-                &sock,
-                &buf[..n],
-                from,
-                &mut session,
-                &mut pad,
-                &mut reattach_at,
-            ),
-            Err(e) if is_timeout(&e) => {}
-            Err(e) => shared.log(Level::Warn, format!("input socket recv failed: {e}")),
-        }
+    /// The first pad is plugged in before anything else happens, on this
+    /// thread: there is nobody to stall yet, and a phone must not be told "no
+    /// backend" because it was quick.
+    fn install_first_pad(&mut self) {
+        let result = backend::create(self.backend).map(|mut pad| {
+            let index = pad.user_index();
+            (pad, index)
+        });
+        self.accept_pad(0, result);
+    }
 
-        let now = Instant::now();
-
-        // --- watchdog: this runs every iteration, including while packets are
-        // flowing, so a stall is caught within one loop rather than one timeout.
-        if let Some(s) = session.as_mut() {
-            let idle = now.duration_since(s.last_packet);
-            if idle > DROP_AFTER {
-                let name = s.name.clone();
-                finish_session(
-                    &shared,
-                    &mut session,
-                    &mut pad,
-                    &format!("no packets from {name} for {:.1}s", idle.as_secs_f32()),
-                );
-                shared.stats.counters.sessions_dropped.fetch_add(1, REL);
-            } else if idle > NEUTRAL_AFTER && !s.neutralised {
-                s.neutralised = true;
-                shared.stats.gauges.neutralised.store(true, REL);
-                shared.stats.counters.neutralisations.fetch_add(1, REL);
-                neutralise(&shared, &mut pad);
-                shared.log(
-                    Level::Warn,
-                    format!(
-                        "input stalled ({} ms) — controls released",
-                        idle.as_millis()
-                    ),
-                );
-            }
-        }
-
-        // --- periodic feedback to the phone ---------------------------------
-        if now.duration_since(last_feedback) >= FEEDBACK_EVERY {
-            last_feedback = now;
-            if let Some(s) = session.as_mut() {
-                s.rates.tick(now, &shared.stats.gauges);
-                let rumble = pad.as_mut().and_then(|p| p.poll_rumble()).unwrap_or((0, 0));
-                let fb = FeedbackPacket {
-                    session_id: s.id,
-                    echo_client_time_ms: s.last_client_time_ms,
-                    rumble_large: rumble.0,
-                    rumble_small: rumble.1,
-                    accepted_pps: shared.stats.gauges.pps.load(REL).min(u16::MAX as u32) as u16,
-                    loss_permille: shared
-                        .stats
-                        .gauges
-                        .loss_permille
-                        .load(REL)
-                        .min(u16::MAX as u32) as u16,
+    fn accept_pad(&mut self, i: usize, result: Result<(Box<dyn VirtualPad>, Option<u32>), String>) {
+        let kind = self.backend;
+        match result {
+            Ok((pad, index)) => {
+                self.slots[i].pad = Some(pad);
+                self.shared.with_live(i, |l| l.user_index = index);
+                if i == 0 {
+                    self.shared.set_status(|s| {
+                        s.backend_kind = Some(kind);
+                        s.backend_label = kind.label().to_string();
+                        s.backend_ready = true;
+                        s.backend_error = None;
+                        s.user_index = index;
+                    });
+                }
+                let slot = match index {
+                    Some(n) => format!(" on XInput slot {n}"),
+                    None => String::new(),
                 };
-                let mut out = [0u8; FEEDBACK_LEN];
-                encode_feedback(&fb, &s.key, &mut out);
-                if let Err(e) = sock.send_to(&out, s.addr) {
-                    shared.log(Level::Warn, format!("could not send feedback: {e}"));
+                self.shared.log(
+                    Level::Info,
+                    format!("{} for player {} ready{slot}", kind.label(), i + 1),
+                );
+            }
+            Err(e) => {
+                self.shared.with_live(i, |l| l.user_index = None);
+                if i == 0 {
+                    self.shared.set_status(|s| {
+                        s.backend_kind = Some(kind);
+                        s.backend_label = kind.label().to_string();
+                        s.backend_ready = false;
+                        s.backend_error = Some(e.clone());
+                        s.user_index = None;
+                    });
                 }
+                self.shared.log(Level::Error, e);
+                // A phone with no pad behind it looks connected and does
+                // nothing. End it, so the phone says so and can try again.
+                self.finish_session(i, "its virtual controller could not be plugged in");
             }
         }
     }
 
-    finish_session(&shared, &mut session, &mut pad, "core stopped");
-}
-
-fn is_timeout(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-}
-
-/// How long the pad stays unplugged during a re-attach.
-///
-/// The gap has to be real: without it the host coalesces the removal and the
-/// arrival into no change at all, and the arrival event is the entire point.
-const REATTACH_GAP: Duration = Duration::from_millis(400);
-
-/// Unplug the virtual pad, and say when to plug it back in.
-///
-/// Split in two rather than sleeping through the gap. This runs on the input
-/// thread, so sleeping here would stop the socket being drained and stop the
-/// watchdog ticking for the whole 400 ms — during which a phone at 250 Hz
-/// sends a hundred packets into a socket buffer nobody is reading.
-///
-/// Reachable from the companion window and from the phone, because the moment
-/// it is most needed is mid-game with the companion behind a fullscreen window.
-fn begin_reattach(
-    shared: &Shared,
-    pad: &mut Option<Box<dyn VirtualPad>>,
-    source: &str,
-) -> Option<Instant> {
-    shared.log(
-        Level::Info,
-        format!("re-attaching the virtual controller (requested from {source})"),
-    );
-    drop(pad.take());
-    Some(Instant::now() + REATTACH_GAP)
-}
-
-fn finish_reattach(
-    shared: &Shared,
-    pad: &mut Option<Box<dyn VirtualPad>>,
-    session: &mut Option<Session>,
-) {
-    let kind = shared
-        .status_snapshot()
-        .backend_kind
-        .unwrap_or(BackendKind::Xbox360);
-    *pad = install_backend(shared, kind);
-
-    // The gap was our doing, so don't let the watchdog report it as the phone
-    // stalling.
-    if let Some(s) = session.as_mut() {
-        s.last_packet = Instant::now();
-        s.neutralised = false;
-    }
-    shared.stats.gauges.neutralised.store(false, REL);
-}
-
-fn neutralise(shared: &Shared, pad: &mut Option<Box<dyn VirtualPad>>) {
-    if let Some(p) = pad.as_mut() {
-        if let Err(e) = p.neutralise() {
-            shared.stats.counters.backend_errors.fetch_add(1, REL);
-            shared.log(Level::Error, format!("could not neutralise the pad: {e}"));
+    fn request_pad(&mut self, i: usize) {
+        let s = &mut self.slots[i];
+        if s.pad.is_some() || s.plugging {
+            return;
         }
+        s.generation = s.generation.wrapping_add(1);
+        s.plugging = true;
+        let _ = self.plug_tx.send(PlugJob {
+            slot: i,
+            generation: s.generation,
+            kind: self.backend,
+        });
     }
-}
 
-/// End a session and put the controller back to neutral. Every exit path from a
-/// session goes through here so there is exactly one place that can forget to
-/// release the controls.
-fn finish_session(
-    shared: &Shared,
-    session: &mut Option<Session>,
-    pad: &mut Option<Box<dyn VirtualPad>>,
-    reason: &str,
-) {
-    if let Some(s) = session.take() {
-        shared.log(
+    fn unplug(&mut self, i: usize) {
+        let s = &mut self.slots[i];
+        s.generation = s.generation.wrapping_add(1);
+        s.plugging = false;
+        s.replug_at = None;
+        drop(s.pad.take());
+        self.shared.with_live(i, |l| l.user_index = None);
+    }
+
+    /// Unplug a pad, and say when to plug it back in.
+    ///
+    /// Split in two rather than sleeping through the gap. This runs on the input
+    /// thread, so sleeping here would stop the socket being drained and stop the
+    /// watchdog ticking for the whole 400 ms — during which a phone at 250 Hz
+    /// sends a hundred packets into a socket buffer nobody is reading.
+    ///
+    /// Reachable from the companion window and from the phone, because the moment
+    /// it is most needed is mid-game with the companion behind a fullscreen window.
+    fn begin_reattach(&mut self, i: usize, at: Instant) {
+        self.unplug(i);
+        self.slots[i].replug_at = Some(at);
+    }
+
+    /// Every pad that is in use, back in player order.
+    fn begin_reattach_all(&mut self, source: &str) {
+        self.shared.log(
             Level::Info,
-            format!("session with {} ended: {reason}", s.name),
+            format!("re-attaching the virtual controller (requested from {source})"),
         );
-        // Record when we last actually heard from this phone, not just when it
-        // connected, so the device list shows something meaningful.
-        if let Ok(mut cfg) = shared.config.lock() {
-            cfg.touch_device(&s.device_id, crate::now_iso());
-            shared.persist(&cfg);
-        }
-    }
-    neutralise(shared, pad);
-    shared.stats.gauges.connected.store(false, REL);
-    shared.stats.gauges.neutralised.store(false, REL);
-    shared.stats.gauges.pps.store(0, REL);
-    shared.stats.gauges.rtt_us.store(0, REL);
-    shared.set_status(|st| {
-        st.active_device_name = None;
-        st.active_device_addr = None;
-    });
-}
-
-fn handle_input_datagram(
-    shared: &Shared,
-    sock: &UdpSocket,
-    buf: &[u8],
-    from: SocketAddr,
-    session: &mut Option<Session>,
-    pad: &mut Option<Box<dyn VirtualPad>>,
-    reattach_at: &mut Option<Instant>,
-) {
-    let Some(msg_type) = peek_type(buf) else {
-        shared.stats.counters.rejected_malformed.fetch_add(1, REL);
-        return;
-    };
-
-    match msg_type {
-        msg::INPUT => handle_input(shared, buf, from, session, pad),
-        msg::SESSION_REQ => handle_session_req(shared, sock, buf, from, session, pad),
-        msg::BYE => {
-            if let Some(s) = session.as_ref() {
-                if decode_bye(buf, &s.key).is_ok_and(|id| id == s.id) {
-                    finish_session(shared, session, pad, "phone said goodbye");
-                } else {
-                    shared.stats.counters.rejected_mac.fetch_add(1, REL);
-                }
+        let at = Instant::now() + REATTACH_GAP;
+        for i in 0..MAX_PLAYERS {
+            if i == 0 || self.slots[i].pad.is_some() || self.slots[i].plugging {
+                self.begin_reattach(i, at);
             }
         }
-        msg::CONTROL => handle_control(shared, buf, session, pad, reattach_at),
-        _ => {
-            shared.stats.counters.rejected_malformed.fetch_add(1, REL);
-        }
-    }
-}
-
-/// Out-of-band requests from the phone: re-attach the pad, or release
-/// everything. Authenticated with the same session key as input, so these are
-/// no easier to forge than a button press.
-fn handle_control(
-    shared: &Shared,
-    buf: &[u8],
-    session: &mut Option<Session>,
-    pad: &mut Option<Box<dyn VirtualPad>>,
-    reattach_at: &mut Option<Instant>,
-) {
-    let Some(s) = session.as_mut() else {
-        shared
-            .stats
-            .counters
-            .rejected_unknown_session
-            .fetch_add(1, REL);
-        return;
-    };
-
-    let packet = match decode_control(buf, &s.key) {
-        Ok(p) => p,
-        Err(DecodeError::BadMac) => {
-            shared.stats.counters.rejected_mac.fetch_add(1, REL);
-            return;
-        }
-        Err(DecodeError::BadField(_)) => {
-            shared.stats.counters.rejected_field.fetch_add(1, REL);
-            return;
-        }
-        Err(_) => {
-            shared.stats.counters.rejected_malformed.fetch_add(1, REL);
-            return;
-        }
-    };
-
-    if packet.session_id != s.id {
-        shared
-            .stats
-            .counters
-            .rejected_unknown_session
-            .fetch_add(1, REL);
-        return;
     }
 
-    // Strictly increasing. The phone re-sends control messages a few times to
-    // survive loss, so duplicates are expected and must be ignored rather than
-    // acted on twice — re-attaching four times over would be disruptive.
-    if packet.control_seq <= s.last_control_seq {
-        shared.stats.counters.rejected_replay.fetch_add(1, REL);
-        return;
-    }
-    s.last_control_seq = packet.control_seq;
-
-    match packet.command {
-        ControlCommand::ReattachPad => *reattach_at = begin_reattach(shared, pad, "the phone"),
-        ControlCommand::ReleaseAll => {
-            shared.log(Level::Info, "phone requested a full release");
-            if let Some(s) = session.as_mut() {
-                s.neutralised = true;
+    /// Pads that finished plugging in, pads due back, pads nobody needs.
+    fn settle_pads(&mut self) {
+        while let Ok(done) = self.plugged.try_recv() {
+            let s = &mut self.slots[done.slot];
+            if s.generation != done.generation {
+                continue; // dropping `done` unplugs it again
             }
-            shared.stats.gauges.neutralised.store(true, REL);
-            shared.stats.counters.neutralisations.fetch_add(1, REL);
-            neutralise(shared, pad);
+            s.plugging = false;
+            self.accept_pad(done.slot, done.result);
+        }
+        let now = Instant::now();
+        for i in 0..MAX_PLAYERS {
+            if self.slots[i].replug_at.is_some_and(|at| now >= at) {
+                self.slots[i].replug_at = None;
+                self.request_pad(i);
+            }
+            let s = &self.slots[i];
+            let idle = i > 0
+                && s.session.is_none()
+                && s.vacant_since
+                    .is_some_and(|t| now.duration_since(t) > PAD_LINGER);
+            if idle {
+                self.slots[i].vacant_since = None;
+                self.unplug(i);
+            }
         }
     }
-}
 
-fn handle_input(
-    shared: &Shared,
-    buf: &[u8],
-    from: SocketAddr,
-    session: &mut Option<Session>,
-    pad: &mut Option<Box<dyn VirtualPad>>,
-) {
-    let Some(s) = session.as_mut() else {
-        shared
-            .stats
-            .counters
-            .rejected_unknown_session
-            .fetch_add(1, REL);
-        return;
-    };
-
-    if peek_session_id(buf) != Some(s.id) {
-        shared
-            .stats
-            .counters
-            .rejected_unknown_session
-            .fetch_add(1, REL);
-        return;
-    }
-
-    let packet = match decode_input(buf, &s.key) {
-        Ok(p) => p,
-        Err(DecodeError::BadMac) => {
-            shared.stats.counters.rejected_mac.fetch_add(1, REL);
+    /// Only while a phone is actually connected: re-attaching a pad nobody is
+    /// driving achieves nothing and only risks disturbing another one.
+    fn watch_for_cloud_clients(&mut self) {
+        if !self.any_session() {
             return;
         }
-        Err(DecodeError::BadField(_)) => {
-            shared.stats.counters.rejected_field.fetch_add(1, REL);
-            return;
-        }
-        Err(_) => {
-            shared.stats.counters.rejected_malformed.fetch_add(1, REL);
-            return;
-        }
-    };
-
-    if !s.replay.accept(packet.seq) {
-        shared.stats.counters.rejected_replay.fetch_add(1, REL);
-        return;
-    }
-
-    // The MAC already proved this came from the paired phone, so a changed
-    // source address just means the phone moved networks. Follow it rather than
-    // forcing a reconnect.
-    if from != s.addr {
-        shared.log(
-            Level::Info,
-            format!("{} moved from {} to {from}", s.name, s.addr),
-        );
-        s.addr = from;
-    }
-
-    let now = Instant::now();
-    s.last_packet = now;
-    s.last_client_time_ms = packet.client_time_ms;
-    s.rates.record(packet.seq, now);
-
-    if s.neutralised {
-        s.neutralised = false;
-        shared.stats.gauges.neutralised.store(false, REL);
-        shared.log(Level::Info, "input resumed");
-    }
-
-    shared.stats.counters.accepted.fetch_add(1, REL);
-    shared.stats.gauges.rtt_us.store(packet.rtt_us, REL);
-    shared
-        .trace
-        .record(packet.seq, packet.rtt_us, &packet.state);
-
-    if let Some(p) = pad.as_mut() {
-        if let Err(e) = p.apply(&packet.state) {
-            shared.stats.counters.backend_errors.fetch_add(1, REL);
-            shared.log(Level::Error, e);
+        let want = self
+            .shared
+            .config
+            .lock()
+            .map(|c| c.auto_reattach)
+            .unwrap_or(false);
+        if self.cloud.poll(Instant::now(), want) {
+            let who = self
+                .cloud
+                .any_seen()
+                .unwrap_or("a cloud client")
+                .to_string();
+            self.begin_reattach_all(&format!("{who} starting"));
         }
     }
-}
 
-fn handle_session_req(
-    shared: &Shared,
-    sock: &UdpSocket,
-    buf: &[u8],
-    from: SocketAddr,
-    session: &mut Option<Session>,
-    pad: &mut Option<Box<dyn VirtualPad>>,
-) {
-    let device_id = match peek_session_req_device(buf) {
-        Ok(id) => id,
-        Err(_) => {
-            shared.stats.counters.rejected_malformed.fetch_add(1, REL);
-            return;
+    /// The only place a state reaches a pad, and the window's copy with it.
+    fn drive(&mut self, i: usize, state: &ControllerState, motion: bool) {
+        if let Some(p) = self.slots[i].pad.as_mut() {
+            if let Err(e) = p.apply(state) {
+                self.count(|c| &c.backend_errors);
+                self.shared.log(Level::Error, e);
+            }
         }
-    };
+        // Never wait for the window. If it happens to be reading, the next
+        // packet is 4 ms away; a release is worth the wait, and rare.
+        let live = if state.is_neutral() {
+            self.shared.live[i].lock().ok()
+        } else {
+            self.shared.live[i].try_lock().ok()
+        };
+        if let Some(mut l) = live {
+            l.record(state, motion);
+        }
+    }
 
-    let (token, name) = {
-        let Ok(cfg) = shared.config.lock() else {
+    // --- sessions ------------------------------------------------------------
+
+    fn finish_all(&mut self, reason: &str) {
+        for i in 0..MAX_PLAYERS {
+            self.finish_session(i, reason);
+        }
+    }
+
+    /// End a session and put its controller back to neutral. Every exit path
+    /// from a session goes through here so there is exactly one place that can
+    /// forget to release the controls.
+    fn finish_session(&mut self, i: usize, reason: &str) {
+        if let Some(s) = self.slots[i].session.take() {
+            self.slots[i].vacant_since = Some(Instant::now());
+            self.shared.log(
+                Level::Info,
+                format!("session with {} ended: {reason}", s.name),
+            );
+            // Record when we last actually heard from this phone, not just when
+            // it connected, so the device list shows something meaningful.
+            if let Ok(mut cfg) = self.shared.config.lock() {
+                cfg.touch_device(&s.device_id, crate::now_iso());
+                self.shared.persist(&cfg);
+            }
+        }
+        self.slots[i].rumble_test_until = None;
+        self.drive(i, &ControllerState::NEUTRAL, false);
+        self.shared.stats.gauges[i].reset();
+        self.shared.with_live(i, |l| {
+            l.connected = false;
+            l.addr.clear();
+        });
+    }
+
+    fn watchdog(&mut self, i: usize, now: Instant) {
+        let Some(s) = self.slots[i].session.as_mut() else {
             return;
         };
-        (
-            cfg.token_for(&device_id),
-            cfg.name_for(&device_id)
-                .unwrap_or("unknown phone")
-                .to_string(),
-        )
-    };
-
-    let Some(token) = token else {
-        shared.log(
-            Level::Warn,
-            format!("{from} tried to connect but is not paired"),
-        );
-        // No token means no key to sign a reply with, so the phone learns this
-        // from the discovery response's `alreadyPaired` flag instead.
-        shared
-            .stats
-            .counters
-            .rejected_unknown_session
-            .fetch_add(1, REL);
-        return;
-    };
-
-    let req = match decode_session_req(buf, &token) {
-        Ok(r) => r,
-        Err(_) => {
-            shared.stats.counters.rejected_mac.fetch_add(1, REL);
-            shared.log(
+        let idle = now.duration_since(s.last_packet);
+        if idle > DROP_AFTER {
+            let why = format!("no packets from {} for {:.1}s", s.name, idle.as_secs_f32());
+            self.finish_session(i, &why);
+            self.count(|c| &c.sessions_dropped);
+        } else if idle > NEUTRAL_AFTER && !s.neutralised {
+            let name = s.name.clone();
+            self.release(i);
+            self.shared.log(
                 Level::Warn,
-                format!("session request from {from} failed authentication"),
+                format!(
+                    "input from {name} stalled ({} ms) — controls released",
+                    idle.as_millis()
+                ),
+            );
+        }
+    }
+
+    fn release(&mut self, i: usize) {
+        if let Some(s) = self.slots[i].session.as_mut() {
+            s.neutralised = true;
+        }
+        self.shared.stats.gauges[i].neutralised.store(true, REL);
+        self.count(|c| &c.neutralisations);
+        self.drive(i, &ControllerState::NEUTRAL, false);
+    }
+
+    fn feedback(&mut self, i: usize, now: Instant) {
+        let slot = &mut self.slots[i];
+        let Some(s) = slot.session.as_mut() else {
+            return;
+        };
+        let gauges = &self.shared.stats.gauges[i];
+        s.rates.tick(now, gauges);
+
+        let mut rumble = slot
+            .pad
+            .as_mut()
+            .and_then(|p| p.poll_rumble())
+            .unwrap_or((0, 0));
+        match slot.rumble_test_until {
+            Some(t) if now < t => rumble = (200, 120),
+            Some(_) => slot.rumble_test_until = None,
+            None => {}
+        }
+
+        // The number Windows gave this pad, not one PhonePad invents: "player
+        // 2" on the phone has to be player 2 in the game. Windows can take a
+        // moment to assign it, so keep asking until it has.
+        let mut index = self.shared.live[i]
+            .lock()
+            .map(|l| l.user_index)
+            .unwrap_or(None);
+        if index.is_none() {
+            index = slot.pad.as_mut().and_then(|p| p.user_index());
+            if index.is_some() {
+                self.shared.with_live(i, |l| l.user_index = index);
+            }
+        }
+
+        let fb = FeedbackPacket {
+            session_id: s.id,
+            echo_client_time_ms: s.last_client_time_ms,
+            rumble_large: rumble.0,
+            rumble_small: rumble.1,
+            accepted_pps: gauges.pps.load(REL).min(u16::MAX as u32) as u16,
+            loss_permille: gauges.loss_permille.load(REL).min(u16::MAX as u32) as u16,
+            player: index.map_or(0, |n| n as u8 + 1),
+            features: FEATURE_LAYOUTS,
+        };
+        let mut out = [0u8; FEEDBACK_LEN];
+        encode_feedback(&fb, &s.key, &mut out);
+        if let Err(e) = self.sock.send_to(&out, s.addr) {
+            self.shared
+                .log(Level::Warn, format!("could not send feedback: {e}"));
+        }
+    }
+
+    // --- datagrams -----------------------------------------------------------
+
+    fn datagram(&mut self, buf: &[u8], from: SocketAddr) {
+        let Some(msg_type) = peek_type(buf) else {
+            self.count(|c| &c.rejected_malformed);
+            return;
+        };
+        if msg_type == msg::SESSION_REQ {
+            self.session_req(buf, from);
+            return;
+        }
+        if !matches!(
+            msg_type,
+            msg::INPUT | msg::BYE | msg::CONTROL | msg::LAYOUT_PART | msg::LAYOUT_ACK
+        ) {
+            self.count(|c| &c.rejected_malformed);
+            return;
+        }
+        let Some(i) = self.slot_of(peek_session_id(buf)) else {
+            self.count(|c| &c.rejected_unknown_session);
+            return;
+        };
+        let outcome = match msg_type {
+            msg::INPUT => self.input(i, buf, from),
+            msg::BYE => self.bye(i, buf),
+            msg::CONTROL => self.control(i, buf),
+            msg::LAYOUT_PART => self.layout_part(i, buf),
+            _ => self.layout_ack(i, buf),
+        };
+        match outcome {
+            Ok(()) => {}
+            Err(DecodeError::BadMac) => self.count(|c| &c.rejected_mac),
+            Err(DecodeError::BadField(_)) => self.count(|c| &c.rejected_field),
+            Err(_) => self.count(|c| &c.rejected_malformed),
+        }
+    }
+
+    fn session(&mut self, i: usize) -> &mut Session {
+        self.slots[i]
+            .session
+            .as_mut()
+            .expect("slot_of only returns slots with a session")
+    }
+
+    fn bye(&mut self, i: usize, buf: &[u8]) -> Result<(), DecodeError> {
+        decode_bye(buf, &self.session(i).key)?;
+        self.finish_session(i, "phone said goodbye");
+        Ok(())
+    }
+
+    /// Out-of-band requests from the phone: re-attach its pad, or release
+    /// everything. Authenticated with the same session key as input, so these
+    /// are no easier to forge than a button press.
+    fn control(&mut self, i: usize, buf: &[u8]) -> Result<(), DecodeError> {
+        let s = self.session(i);
+        let packet = decode_control(buf, &s.key)?;
+
+        // Strictly increasing. The phone re-sends control messages a few times to
+        // survive loss, so duplicates are expected and must be ignored rather than
+        // acted on twice — re-attaching four times over would be disruptive.
+        if packet.control_seq <= s.last_control_seq {
+            self.count(|c| &c.rejected_replay);
+            return Ok(());
+        }
+        s.last_control_seq = packet.control_seq;
+        let name = s.name.clone();
+
+        match packet.command {
+            // Only its own pad. The other player is mid-game too, and Windows
+            // gives back the slot that was just freed, so nobody moves.
+            ControlCommand::ReattachPad => {
+                self.shared.log(
+                    Level::Info,
+                    format!("re-attaching the virtual controller (requested from {name})"),
+                );
+                self.begin_reattach(i, Instant::now() + REATTACH_GAP);
+            }
+            ControlCommand::ReleaseAll => {
+                self.shared
+                    .log(Level::Info, format!("{name} requested a full release"));
+                self.release(i);
+            }
+        }
+        Ok(())
+    }
+
+    fn input(&mut self, i: usize, buf: &[u8], from: SocketAddr) -> Result<(), DecodeError> {
+        let s = self.session(i);
+        let packet = decode_input(buf, &s.key)?;
+        if !s.replay.accept(packet.seq) {
+            self.count(|c| &c.rejected_replay);
+            return Ok(());
+        }
+
+        // The MAC already proved this came from the paired phone, so a changed
+        // source address just means the phone moved networks. Follow it rather
+        // than forcing a reconnect.
+        let moved = (from != s.addr).then(|| format!("{} moved to {from}", s.name));
+        s.addr = from;
+
+        let now = Instant::now();
+        s.last_packet = now;
+        s.last_client_time_ms = packet.client_time_ms;
+        s.rates.record(packet.seq, now);
+        let resumed = std::mem::take(&mut s.neutralised);
+
+        if let Some(text) = moved {
+            self.shared.log(Level::Info, text);
+            self.shared.with_live(i, |l| l.addr = from.to_string());
+        }
+        if resumed {
+            self.shared.stats.gauges[i].neutralised.store(false, REL);
+            self.shared.log(Level::Info, "input resumed");
+        }
+
+        self.count(|c| &c.accepted);
+        self.shared.stats.gauges[i].rtt_us.store(packet.rtt_us, REL);
+        self.shared
+            .trace
+            .record(packet.seq, packet.rtt_us, &packet.state);
+        self.drive(i, &packet.state, packet.flags & INPUT_FLAG_MOTION != 0);
+        Ok(())
+    }
+
+    fn session_req(&mut self, buf: &[u8], from: SocketAddr) {
+        let Ok(device_id) = peek_session_req_device(buf) else {
+            self.count(|c| &c.rejected_malformed);
+            return;
+        };
+
+        let (token, name) = {
+            let Ok(cfg) = self.shared.config.lock() else {
+                return;
+            };
+            (
+                cfg.token_for(&device_id),
+                cfg.name_for(&device_id)
+                    .unwrap_or("unknown phone")
+                    .to_string(),
+            )
+        };
+
+        let Some(token) = token else {
+            self.shared.log(
+                Level::Warn,
+                format!("{from} tried to connect but is not paired"),
+            );
+            // No token means no key to sign a reply with, so the phone learns this
+            // from the discovery response's `alreadyPaired` flag instead.
+            self.count(|c| &c.rejected_unknown_session);
+            return;
+        };
+
+        let req = match decode_session_req(buf, &token) {
+            Ok(r) => r,
+            Err(_) => {
+                self.count(|c| &c.rejected_mac);
+                self.shared.log(
+                    Level::Warn,
+                    format!("session request from {from} failed authentication"),
+                );
+                return;
+            }
+        };
+
+        if self.repeated_request(&device_id, &req.client_nonce, from) {
+            return;
+        }
+
+        let place = self.place_for(&device_id);
+        // The first pad stands for the driver: if Windows would not give us
+        // that one, it will not give us another. Mid-re-attach it is absent on
+        // purpose, which is not the same thing.
+        let backend_ready = self.shared.status_snapshot().backend_ready;
+        let status = match place {
+            _ if !backend_ready => SessionStatus::NoBackend,
+            None => SessionStatus::ServerBusy,
+            Some(_) => SessionStatus::Ok,
+        };
+
+        let server_nonce = random_bytes::<16>();
+        let session_id = loop {
+            let id = u32::from_le_bytes(random_bytes::<4>()).max(1);
+            if self.slot_of(Some(id)).is_none() {
+                break id;
+            }
+        };
+        let resp = SessionResp {
+            status,
+            session_id,
+            server_nonce,
+        };
+        let mut out = [0u8; SESSION_RESP_LEN];
+        encode_session_resp(&resp, &token, &mut out);
+        if let Err(e) = self.sock.send_to(&out, from) {
+            self.shared.log(
+                Level::Warn,
+                format!("could not reply to session request: {e}"),
             );
             return;
         }
-    };
 
-    let status = if pad.as_ref().is_some() {
-        SessionStatus::Ok
-    } else {
-        SessionStatus::NoBackend
-    };
+        let i = match (status, place) {
+            (SessionStatus::Ok, Some(i)) => i,
+            (SessionStatus::ServerBusy, _) => {
+                self.shared.log(
+                    Level::Warn,
+                    format!("refused {name}: {MAX_PLAYERS} phones are already playing"),
+                );
+                return;
+            }
+            _ => {
+                self.shared.log(
+                    Level::Warn,
+                    format!("refused {name}: no virtual controller backend is available"),
+                );
+                return;
+            }
+        };
 
-    let server_nonce = random_bytes::<16>();
-    let session_id = u32::from_le_bytes(random_bytes::<4>()).max(1);
+        // Replacing this phone's old session must release its controls first.
+        if self.slots[i].session.is_some() {
+            self.finish_session(i, "replaced by a new session");
+        }
 
-    let resp = SessionResp {
-        status,
-        session_id,
-        server_nonce,
-    };
-    let mut out = [0u8; SESSION_RESP_LEN];
-    encode_session_resp(&resp, &token, &mut out);
-    if let Err(e) = sock.send_to(&out, from) {
-        shared.log(
-            Level::Warn,
-            format!("could not reply to session request: {e}"),
+        let key = crypto::derive_session_key(&token, &req.client_nonce, &server_nonce);
+        let slot = &mut self.slots[i];
+        slot.last_device = Some(device_id);
+        slot.vacant_since = None;
+        slot.session = Some(Session {
+            id: session_id,
+            key,
+            device_id,
+            name: name.clone(),
+            addr: from,
+            replay: ReplayWindow::new(),
+            rates: RateTracker::new(),
+            last_packet: Instant::now(),
+            last_client_time_ms: 0,
+            neutralised: false,
+            last_control_seq: 0,
+            opened_by: req.client_nonce,
+            answer: out,
+            layout_in: Incoming::default(),
+            layout_out: None,
+            layout_queue: VecDeque::new(),
+            next_transfer: 0,
+        });
+        if self.slots[i].replug_at.is_none() {
+            self.request_pad(i);
+        }
+
+        self.count(|c| &c.sessions_started);
+        self.shared.stats.gauges[i].connected.store(true, REL);
+        self.shared.with_live(i, |l| {
+            l.connected = true;
+            l.name = name.clone();
+            l.addr = from.to_string();
+            l.seen = Seen::default();
+        });
+        self.shared.log(
+            Level::Info,
+            format!("{name} connected from {from} as player {}", i + 1),
         );
-        return;
+
+        if let Ok(mut cfg) = self.shared.config.lock() {
+            cfg.touch_device(&device_id, crate::now_iso());
+            self.shared.persist(&cfg);
+        }
     }
 
-    if status != SessionStatus::Ok {
-        shared.log(
-            Level::Warn,
-            format!("refused {name}: no virtual controller backend is available"),
+    /// The same request again, because either it or its answer seemed lost.
+    ///
+    /// Answer it the same way. Opening another session instead would change the
+    /// key under a phone that had just accepted the first answer, and leave it
+    /// sending packets nobody can verify.
+    fn repeated_request(&self, device: &DeviceId, nonce: &[u8; 16], from: SocketAddr) -> bool {
+        let Some(s) = self
+            .slots
+            .iter()
+            .filter_map(|s| s.session.as_ref())
+            .find(|s| s.device_id == *device && s.opened_by == *nonce)
+        else {
+            return false;
+        };
+        let _ = self.sock.send_to(&s.answer, from);
+        true
+    }
+
+    /// Where a phone goes: its own live session, then the pad it had before,
+    /// then the first free one. `None` when every place is taken by others.
+    fn place_for(&self, device: &DeviceId) -> Option<usize> {
+        let own = |s: &Slot| s.session.as_ref().is_some_and(|s| s.device_id == *device);
+        let before = |s: &Slot| s.session.is_none() && s.last_device == Some(*device);
+        self.slots
+            .iter()
+            .position(own)
+            .or_else(|| self.slots.iter().position(before))
+            .or_else(|| self.slots.iter().position(|s| s.session.is_none()))
+    }
+
+    // --- layouts -------------------------------------------------------------
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// Copies and acknowledges only. What the bytes mean is another thread's
+    /// problem: nothing here may take longer than the next input packet.
+    fn layout_part(&mut self, i: usize, buf: &[u8]) -> Result<(), DecodeError> {
+        let s = self.session(i);
+        let p = decode_layout_part(buf, &s.key)?;
+        if p.from_pc {
+            return Err(DecodeError::BadField("reflected layout part"));
+        }
+        let (next, beyond) = match s
+            .layout_in
+            .on_part(p.transfer_id, p.index, p.count, p.payload)
+        {
+            Received::Ignored => return Ok(()),
+            Received::Ack(next, beyond) => (next, beyond),
+            Received::Complete(next, document) => {
+                let _ = self.documents.send((i, document));
+                (next, 0)
+            }
+        };
+        let s = self.session(i);
+        let ack = encode_layout_ack(
+            &LayoutAck {
+                from_pc: true,
+                session_id: p.session_id,
+                transfer_id: p.transfer_id,
+                next,
+                beyond,
+            },
+            &s.key,
         );
-        return;
+        let addr = s.addr;
+        let _ = self.sock.send_to(&ack, addr); // a lost ack is repaired by the resend
+        Ok(())
     }
 
-    // Replacing an existing session must release the old one's controls first.
-    if session.is_some() {
-        finish_session(shared, session, pad, "replaced by a new session");
+    fn layout_ack(&mut self, i: usize, buf: &[u8]) -> Result<(), DecodeError> {
+        let now = self.now_ms();
+        let s = self.session(i);
+        let a = decode_layout_ack(buf, &s.key)?;
+        if a.from_pc {
+            return Err(DecodeError::BadField("reflected layout ack"));
+        }
+        if let Some(out) = s.layout_out.as_mut() {
+            out.on_ack(a.transfer_id, a.next, a.beyond, now);
+        }
+        Ok(())
     }
 
-    let key = crypto::derive_session_key(&token, &req.client_nonce, &server_nonce);
-    *session = Some(Session {
-        id: session_id,
-        key,
-        device_id,
-        name: name.clone(),
-        addr: from,
-        replay: ReplayWindow::new(),
-        rates: RateTracker::new(),
-        last_packet: Instant::now(),
-        last_client_time_ms: 0,
-        neutralised: false,
-        last_control_seq: 0,
-    });
+    fn pump_layouts(&mut self) {
+        let now = self.now_ms();
+        for slot in &mut self.slots {
+            let Some(s) = slot.session.as_mut() else {
+                continue;
+            };
+            if s.layout_out.as_ref().is_some_and(|o| o.has_failed()) {
+                self.shared.log(
+                    Level::Warn,
+                    format!("{} did not acknowledge a layout change", s.name),
+                );
+                s.layout_out = None;
+            }
+            if s.layout_out.as_ref().is_none_or(|o| o.is_done()) {
+                s.layout_out = s.layout_queue.pop_front().and_then(|(_, doc)| {
+                    s.next_transfer += 1;
+                    Outgoing::new(s.next_transfer, doc, now)
+                });
+            }
+            let Some(out) = s.layout_out.as_mut() else {
+                continue;
+            };
+            for index in out.poll(now) {
+                let part = encode_layout_part(
+                    &LayoutPart {
+                        from_pc: true,
+                        session_id: s.id,
+                        transfer_id: out.id(),
+                        index,
+                        count: out.count(),
+                        payload: out.part(index),
+                    },
+                    &s.key,
+                );
+                let _ = self.sock.send_to(&part, s.addr);
+            }
+        }
+    }
+}
 
-    shared.stats.counters.sessions_started.fetch_add(1, REL);
-    shared.stats.gauges.connected.store(true, REL);
-    shared.set_status(|st| {
-        st.active_device_name = Some(name.clone());
-        st.active_device_addr = Some(from.to_string());
-    });
-    shared.log(Level::Info, format!("{name} connected from {from}"));
-
-    if let Ok(mut cfg) = shared.config.lock() {
-        cfg.touch_device(&device_id, crate::now_iso());
-        shared.persist(&cfg);
+/// Turns finished documents into layouts, away from the input path.
+fn layout_thread(shared: Arc<Shared>, inbox: Receiver<(usize, Vec<u8>)>) {
+    let mut stamp = 0;
+    while let Ok((player, document)) = inbox.recv() {
+        match Library::parse(&document) {
+            Ok(mut library) => {
+                stamp += 1;
+                library.stamp = stamp;
+                if let Ok(mut all) = shared.libraries.lock() {
+                    all[player] = Some(library);
+                }
+            }
+            Err(e) => shared.log(
+                Level::Warn,
+                format!("could not read the phone's layouts: {e}"),
+            ),
+        }
     }
 }
 

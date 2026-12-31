@@ -9,6 +9,7 @@
 pub mod crypto;
 pub mod packet;
 pub mod replay;
+pub mod transfer;
 
 pub use crypto::{PairingKeys, SessionKey, Token};
 pub use packet::*;
@@ -40,6 +41,10 @@ pub mod msg {
     pub const FEEDBACK: u8 = 0x11;
     pub const BYE: u8 = 0x12;
     pub const CONTROL: u8 = 0x13;
+    /// One piece of a layout document, in either direction.
+    pub const LAYOUT_PART: u8 = 0x14;
+    /// How much of a layout document has arrived.
+    pub const LAYOUT_ACK: u8 = 0x15;
 }
 
 /// Out-of-band actions the phone can ask the PC to perform.
@@ -65,6 +70,19 @@ impl ControlCommand {
         })
     }
 }
+
+/// INPUT header flag: motion (tilt steering or gyro aim) is contributing.
+pub const INPUT_FLAG_MOTION: u8 = 0x01;
+
+/// FEEDBACK feature bit: this PC accepts LAYOUT_PART. A 1.1 companion sends
+/// zero here, and logs an error for every datagram over 256 bytes, so the
+/// phone must not send layouts until it has seen this.
+pub const FEATURE_LAYOUTS: u8 = 0x01;
+
+/// Header flag on LAYOUT_PART and LAYOUT_ACK: sent by the PC. Both directions
+/// share one session key, so without this a captured part could be reflected
+/// back at whoever sent it and still authenticate.
+pub const LAYOUT_FLAG_FROM_PC: u8 = 0x01;
 
 /// Button bits. Deliberately identical to XInput's `wButtons` so the companion
 /// copies the field straight through with no translation step.

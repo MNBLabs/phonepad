@@ -6,9 +6,12 @@
 /// the transport, which is what keeps the hot path free of rebuilds.
 library;
 
+import 'dart:ui' show Size;
+
 import 'package:flutter/foundation.dart';
 
 import 'core/demo.dart';
+import 'core/layout_sync.dart';
 import 'core/net/connection.dart';
 import 'core/store.dart';
 import 'model/layout.dart';
@@ -18,6 +21,8 @@ import 'platform/phonepad_platform.dart';
 class AppController extends ChangeNotifier {
   AppController._(this.store, this.connection) {
     connection.addListener(notifyListeners);
+    connection.onLayoutsWanted = shareLayouts;
+    connection.onDocument = _onDocument;
     _loadLayouts();
   }
 
@@ -64,9 +69,16 @@ class AppController extends ChangeNotifier {
       try {
         final l = ControllerLayout.fromJson(raw);
         // A saved layout with a built-in id is an edited copy of that preset;
-        // it replaces the pristine version.
-        layouts.removeWhere((existing) => existing.id == l.id);
-        layouts.add(l);
+        // it takes the pristine version's place in the list. Its *place*
+        // matters: a player who never picked a layout is on the first one, and
+        // moving an edited Standard to the end used to put them on Racing at
+        // the next launch.
+        final i = layouts.indexWhere((existing) => existing.id == l.id);
+        if (i >= 0) {
+          layouts[i] = l;
+        } else {
+          layouts.add(l);
+        }
       } catch (e) {
         debugPrint('PhonePad: skipping unreadable layout: $e');
       }
@@ -75,16 +87,90 @@ class AppController extends ChangeNotifier {
 
   ControllerLayout get activeLayout {
     final id = settings.activeLayoutId;
-    for (final l in layouts) {
-      if (l.id == id) return l;
+    return layoutById(id) ?? layouts.first;
+  }
+
+  ControllerLayout? layoutById(String? id) =>
+      layouts.where((l) => l.id == id).firstOrNull;
+
+  // --- editing from the PC ---------------------------------------------------
+
+  /// A layout being edited on the PC, shown on the controller but not kept.
+  ControllerLayout? _preview;
+
+  /// What the controller should be showing.
+  ControllerLayout get playedLayout => _preview ?? activeLayout;
+
+  Size _viewport = const Size(915, 412);
+  int _revision = 0;
+
+  /// The controller's area on screen, so the PC draws this phone's proportions.
+  void setViewport(Size size) {
+    if (size == _viewport || size.isEmpty) return;
+    _viewport = size;
+    shareLayouts();
+  }
+
+  /// [notify] is false when a screen is being torn down, where telling the rest
+  /// of the tree to rebuild is not allowed.
+  void endPreview({bool notify = true}) {
+    if (_preview == null) return;
+    _preview = null;
+    if (notify) notifyListeners();
+  }
+
+  /// Describe every layout to the companion, if there is one that listens.
+  void shareLayouts() {
+    if (!connection.layoutsSupported) return;
+    connection.sendDocument(encodeLibrary(
+      layouts: layouts,
+      activeId: activeLayout.id,
+      viewport: _viewport,
+      revision: ++_revision,
+    ));
+  }
+
+  void _onDocument(Uint8List document) {
+    final request = LayoutRequest.parse(document);
+    if (request != null) applyLayoutRequest(request);
+  }
+
+  /// Everything but a preview ends by describing the result, including a
+  /// request that could not be honoured, so the PC never shows a wish as fact.
+  Future<void> applyLayoutRequest(LayoutRequest request) async {
+    switch (request) {
+      case PreviewLayout(:final layout):
+        // Only a layout this phone still has; it may have been deleted here
+        // while being edited there.
+        if (layoutById(layout.id) == null) break;
+        _preview = layout;
+        notifyListeners();
+        return;
+      case RevertPreview():
+        endPreview();
+      case ActivateLayout(:final id):
+        _preview = null;
+        if (layoutById(id) != null) await setActiveLayout(id);
+      case SaveLayout(:final layout):
+        _preview = null;
+        if (layoutById(layout.id) != null) await saveLayout(layout);
+      case AddLayout(:final layout):
+        _preview = null;
+        layout.id = 'layout-${DateTime.now().microsecondsSinceEpoch}';
+        await saveLayout(layout);
+        await setActiveLayout(layout.id);
+      case RenameLayout(:final id, :final name):
+        final layout = layoutById(id);
+        if (layout != null) await renameLayout(layout, name);
     }
-    return layouts.first;
+    shareLayouts();
   }
 
   Future<void> setActiveLayout(String id) async {
     settings.activeLayoutId = id;
     await store.save();
     notifyListeners();
+    shareLayouts();
   }
 
   Future<void> saveLayout(ControllerLayout layout) async {
@@ -103,6 +189,7 @@ class AppController extends ChangeNotifier {
       ..add(layout.toJson());
     await store.save();
     notifyListeners();
+    shareLayouts();
   }
 
   Future<ControllerLayout> duplicateLayout(

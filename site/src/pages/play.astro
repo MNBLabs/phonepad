@@ -1,0 +1,309 @@
+---
+import Base from "../layouts/Base.astro";
+import mark from "../../../brand/mark.svg?raw";
+
+/** The game draws the mark from the same file as everything else. */
+const paths = [...mark.matchAll(/ d="([^"]+)"/g)].map((m) => m[1]);
+
+const schema = {
+  "@context": "https://schema.org",
+  "@type": "VideoGame",
+  name: "One Bar Left",
+  description:
+    "A free retro browser game for testing a controller: steer, swing, aim and fire across a blacked-out city.",
+  url: new URL("/play/", Astro.site).href,
+  gamePlatform: ["Web browser", "PC"],
+  playMode: ["SinglePlayer", "CoOp"],
+  genre: ["Arcade", "Racing", "Action"],
+  isAccessibleForFree: true,
+  offers: { "@type": "Offer", price: "0", priceCurrency: "USD" },
+  publisher: { "@type": "Organization", name: "DynShift" },
+};
+---
+
+<Base
+  title="One Bar Left: a free game to test your controller"
+  description="Test a gamepad by playing it. A free retro game in your browser: steer, swing, aim and fire with an Xbox pad, a keyboard, or your phone with PhonePad."
+>
+  <script type="application/ld+json" set:html={JSON.stringify(schema)} slot="head" />
+
+  <section class="arcade">
+    <h1 class="sr">One Bar Left</h1>
+    <div class="screen" id="screen">
+      <canvas
+        id="game"
+        width="480"
+        height="270"
+        tabindex="0"
+        role="application"
+        aria-label="One Bar Left, a game. Arrow keys move through the menu and Enter chooses."
+        data-mark={JSON.stringify(paths)}></canvas>
+      <button id="start" type="button">
+        <strong>Start</strong>
+        <span>with sound</span>
+      </button>
+      <noscript><p class="none">The game needs JavaScript.</p></noscript>
+    </div>
+    <p class="sr" id="say" aria-live="polite"></p>
+    <div class="bar">
+      <p id="device">Keyboard and mouse. Press any button on a controller to use it.</p>
+      <button id="full" type="button">Full screen</button>
+    </div>
+    <div class="shared" id="shared" hidden>
+      <p id="line"></p>
+      <button id="copy" type="button">Copy result</button>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap prose">
+      <h2 style="margin-top:0">Play it with your phone</h2>
+      <p>
+        This is an ordinary game that takes an ordinary controller. PhonePad
+        turns an Android phone into one, so you can <strong>tilt to steer</strong>,
+        <strong>turn the phone to aim</strong> and feel it rumble.
+      </p>
+      <ol>
+        <li><a href="/setup/">Set up PhonePad</a> and connect the phone to this PC.</li>
+        <li>On the phone, choose the <strong>Arcade</strong> layout.</li>
+        <li>Come back here and press any button.</li>
+      </ol>
+      <p>
+        If the van pulls to one side, hold the phone the way you play and press
+        and hold <strong>Tilt</strong> at the top of it. That is straight ahead
+        from then on.
+      </p>
+
+      <h2>Controls</h2>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th></th><th>PhonePad</th><th>Xbox controller</th><th>Keyboard</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>Steer, swing</td><td>Tilt</td><td>Left stick</td><td>← →</td></tr>
+            <tr><td>Go, brake</td><td>RT, LT</td><td>RT, LT</td><td>↑ ↓</td></tr>
+            <tr><td>Jump, let go</td><td>A</td><td>A</td><td>Space</td></tr>
+            <tr><td>Aim</td><td>Hold LB, turn the phone</td><td>Right stick</td><td>Mouse</td></tr>
+            <tr><td>Fire, throw</td><td>RT</td><td>RT</td><td>Click</td></tr>
+            <tr><td>Pause</td><td>Menu</td><td>Menu</td><td>Esc</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <h2>Testing a controller</h2>
+      <p>
+        <strong>Pad check</strong>, on the title screen, lights up every button,
+        stick and trigger as you use it, and buzzes if the browser can. It works
+        with any controller Windows sees. After that, each stage leans on
+        something different: buttons and a half-pulled trigger, then steering and
+        a steady hand, then timing, then aiming while you steer.
+      </p>
+      <p>
+        <strong>Two controllers?</strong> In the last stage the second one takes
+        over the aiming.
+      </p>
+      <p class="small muted">
+        Rumble works in Chrome and Edge. Best scores are kept in this browser and
+        go nowhere else. Everything in the game was made for it, and
+        <a href="https://github.com/MNBLabs/phonepad/tree/main/site/src/game" rel="noopener">the source is open</a>.
+      </p>
+    </div>
+  </section>
+</Base>
+
+<script>
+  import { Game } from "../game/game.js";
+
+  const $ = (id: string) => document.getElementById(id)!;
+  const el = $("game") as HTMLCanvasElement;
+  const screen = $("screen");
+
+  // Whole screen pixels for every game pixel wherever there is room, so the
+  // art stays square. Below twice the size, filling the width matters more.
+  const fit = () => {
+    const full = document.fullscreenElement === screen;
+    const w = full ? innerWidth : screen.clientWidth;
+    const h = full ? innerHeight : Math.max(270, innerHeight - 150);
+    const dpr = devicePixelRatio || 1;
+    const room = Math.min(w / 480, h / 270) * dpr;
+    const k = (room >= 2 ? Math.floor(room) : room) / dpr;
+    el.style.width = `${480 * k}px`;
+    el.style.height = `${270 * k}px`;
+  };
+  addEventListener("resize", fit);
+  document.addEventListener("fullscreenchange", fit);
+  fit();
+
+  const game = new Game(el, {
+    mark: JSON.parse(el.dataset.mark!),
+    onSay: (line: string) => ($("say").textContent = line),
+    onDevice: (d: string) => {
+      $("device").textContent = d === "pad" ? "Controller connected." : "Keyboard and mouse. Press any button on a controller to use it.";
+      if (d === "pad") {
+        // A controller cannot turn the sound on by itself; browsers want a
+        // click. So the button gets out of the way of the game, not of sight.
+        $("start").classList.add("aside");
+        setTimeout(() => ($("start").hidden ||= game.sound.awake), 600);
+      }
+    },
+    onResult: (r: { time: string; rank: string; hit: number; steady: number }) => {
+      $("line").textContent = `I got the signal across the city in ${r.time}, rank ${r.rank}, in One Bar Left. ${location.origin}/play/`;
+      $("shared").hidden = false;
+      $("copy").textContent = "Copy result";
+    },
+  });
+  if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches)
+    $("device").textContent = "This one is played on a PC, with this phone as the controller. Open phonepad.dynshift.com/play there.";
+  // Lets a test drive it, and anyone curious look.
+  Object.assign(window, { game });
+  game.start();
+
+  $("start").addEventListener("click", () => {
+    game.sound.wake();
+    $("start").hidden = true;
+    el.focus({ preventScroll: true });
+  });
+  // Any click or key will do, wherever it lands.
+  for (const kind of ["pointerdown", "keydown"])
+    addEventListener(kind, () => {
+      game.sound.wake();
+      $("start").hidden = true;
+    });
+  $("full").addEventListener("click", () => {
+    game.sound.wake();
+    void game.fullScreen();
+    el.focus({ preventScroll: true });
+  });
+  $("copy").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("line").textContent!);
+      $("copy").textContent = "Copied";
+    } catch {
+      $("copy").textContent = "Select the text and copy it";
+    }
+  });
+</script>
+
+<style>
+  .arcade {
+    background: var(--night);
+    color: #f3f2ff;
+    padding: 20px 16px 24px;
+  }
+  .screen {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    place-items: center;
+    max-width: 1600px;
+    margin: 0 auto;
+  }
+  .screen:fullscreen {
+    max-width: none;
+    background: var(--night);
+  }
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    outline-offset: 2px;
+    touch-action: manipulation;
+  }
+  #start {
+    position: absolute;
+    right: calc(50% - min(50%, 1px) - 1px);
+    bottom: 12%;
+    transform: translateX(50%);
+    display: grid;
+    gap: 2px;
+    padding: 12px 34px;
+    border: 0;
+    border-radius: 999px;
+    background: #5a4fe6;
+    color: #fff;
+    font: inherit;
+    cursor: pointer;
+  }
+  #start[hidden] {
+    display: none;
+  }
+  #start.aside {
+    position: static;
+    transform: none;
+    display: flex;
+    gap: 7px;
+    align-items: baseline;
+    margin-top: 12px;
+    padding: 9px 22px;
+    background: #f2b84b;
+    color: #0b0b14;
+  }
+  #start.aside strong {
+    font-size: 0;
+  }
+  #start.aside strong::after {
+    content: "Click once for sound";
+    font-size: 16px;
+  }
+  #start.aside span {
+    display: none;
+  }
+  #start.aside[hidden] {
+    display: none;
+  }
+  #start strong {
+    font-size: 19px;
+  }
+  #start span {
+    font-size: 13px;
+    opacity: 0.85;
+  }
+  .bar,
+  .shared {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    max-width: 960px;
+    margin: 12px auto 0;
+    font-size: 15px;
+    color: #9b99b8;
+  }
+  .shared[hidden] {
+    display: none;
+  }
+  .bar p,
+  .shared p {
+    margin: 0;
+  }
+  .shared p {
+    color: #f3f2ff;
+    flex: 1 1 320px;
+  }
+  .bar button,
+  .shared button {
+    padding: 7px 18px;
+    border: 1px solid #46427f;
+    border-radius: 999px;
+    background: transparent;
+    color: #f3f2ff;
+    font: inherit;
+    cursor: pointer;
+  }
+  .bar button:hover,
+  .shared button:hover {
+    background: #15152a;
+  }
+  .none {
+    position: absolute;
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+</style>

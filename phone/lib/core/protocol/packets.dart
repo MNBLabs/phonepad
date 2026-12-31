@@ -34,7 +34,24 @@ abstract final class Msg {
   static const int feedback = 0x11;
   static const int bye = 0x12;
   static const int control = 0x13;
+  /// One piece of a layout document, in either direction.
+  static const int layoutPart = 0x14;
+  /// How much of a layout document has arrived.
+  static const int layoutAck = 0x15;
 }
+
+/// INPUT header flag: motion (tilt steering or gyro aim) is contributing.
+const int kInputFlagMotion = 0x01;
+
+/// FEEDBACK feature bit: this PC accepts layouts. A 1.1 companion sends zero,
+/// and logs an error for every datagram over 256 bytes, so nothing is sent
+/// until this has been seen.
+const int kFeatureLayouts = 0x01;
+
+/// Header flag on layout messages: sent by the PC. Both directions share one
+/// session key, so without it a captured part could be reflected back at
+/// whoever sent it and still authenticate.
+const int kLayoutFlagFromPc = 0x01;
 
 /// Out-of-band actions the phone can ask the PC to perform.
 ///
@@ -368,6 +385,13 @@ class FeedbackPacket {
   final int acceptedPps;
   final int lossPermille;
 
+  /// Which player this phone is, from 1. Zero until Windows has assigned the
+  /// pad a slot, and always zero from a 1.1 companion.
+  final int player;
+
+  /// See [kFeatureLayouts].
+  final int features;
+
   const FeedbackPacket({
     required this.sessionId,
     required this.echoClientTimeMs,
@@ -375,6 +399,8 @@ class FeedbackPacket {
     required this.rumbleSmall,
     required this.acceptedPps,
     required this.lossPermille,
+    this.player = 0,
+    this.features = 0,
   });
 }
 
@@ -391,6 +417,8 @@ FeedbackPacket decodeFeedback(Uint8List buf, List<int> sessionKey) {
     rumbleSmall: v.getUint8(13),
     acceptedPps: v.getUint16(14, Endian.little),
     lossPermille: v.getUint16(16, Endian.little),
+    player: buf[18],
+    features: buf[19],
   );
 }
 
@@ -404,6 +432,8 @@ Uint8List encodeFeedback(FeedbackPacket p, List<int> sessionKey) {
   v.setUint8(13, p.rumbleSmall);
   v.setUint16(14, p.acceptedPps, Endian.little);
   v.setUint16(16, p.lossPermille, Endian.little);
+  buf[18] = p.player;
+  buf[19] = p.features;
   buf.setRange(20, 28, mac8(sessionKey, Uint8List.sublistView(buf, 0, 20)));
   return buf;
 }
@@ -438,6 +468,107 @@ Uint8List encodeControl({
   v.setUint32(12, 0, Endian.little); // reserved
   buf.setRange(16, 24, mac8(sessionKey, Uint8List.sublistView(buf, 0, 16)));
   return buf;
+}
+
+// --- LAYOUT ------------------------------------------------------------------
+
+const int _kLayoutHead = 16;
+const int kLayoutAckLen = 24;
+
+class LayoutPart {
+  const LayoutPart({
+    required this.fromPc,
+    required this.sessionId,
+    required this.transferId,
+    required this.index,
+    required this.count,
+    required this.payload,
+  });
+
+  final bool fromPc;
+  final int sessionId;
+  final int transferId;
+  final int index;
+  final int count;
+  final Uint8List payload;
+}
+
+Uint8List encodeLayoutPart(LayoutPart p, List<int> sessionKey) {
+  final end = _kLayoutHead + p.payload.length;
+  final buf = Uint8List(end + 8);
+  final v = ByteData.sublistView(buf);
+  _putHeader(v, Msg.layoutPart, p.fromPc ? kLayoutFlagFromPc : 0);
+  v.setUint32(4, p.sessionId, Endian.little);
+  v.setUint32(8, p.transferId, Endian.little);
+  v.setUint16(12, p.index, Endian.little);
+  v.setUint16(14, p.count, Endian.little);
+  buf.setRange(_kLayoutHead, end, p.payload);
+  buf.setRange(end, end + 8, mac8(sessionKey, Uint8List.sublistView(buf, 0, end)));
+  return buf;
+}
+
+LayoutPart decodeLayoutPart(Uint8List buf, List<int> sessionKey) {
+  _checkHeader(buf, Msg.layoutPart, _kLayoutHead + 1 + 8);
+  final end = buf.length - 8;
+  if (!_verifyMac(sessionKey, buf, end)) {
+    throw const ProtocolException('MAC verification failed');
+  }
+  final v = ByteData.sublistView(buf);
+  return LayoutPart(
+    fromPc: buf[3] & kLayoutFlagFromPc != 0,
+    sessionId: v.getUint32(4, Endian.little),
+    transferId: v.getUint32(8, Endian.little),
+    index: v.getUint16(12, Endian.little),
+    count: v.getUint16(14, Endian.little),
+    payload: Uint8List.sublistView(buf, _kLayoutHead, end),
+  );
+}
+
+class LayoutAck {
+  const LayoutAck({
+    required this.fromPc,
+    required this.sessionId,
+    required this.transferId,
+    required this.next,
+    this.beyond = 0,
+  });
+
+  final bool fromPc;
+  final int sessionId;
+  final int transferId;
+
+  /// The first part still missing; the count once all have arrived.
+  final int next;
+
+  /// Bit `i` set: part `next + 1 + i` has arrived too, out of order.
+  final int beyond;
+}
+
+Uint8List encodeLayoutAck(LayoutAck p, List<int> sessionKey) {
+  final buf = Uint8List(kLayoutAckLen);
+  final v = ByteData.sublistView(buf);
+  _putHeader(v, Msg.layoutAck, p.fromPc ? kLayoutFlagFromPc : 0);
+  v.setUint32(4, p.sessionId, Endian.little);
+  v.setUint32(8, p.transferId, Endian.little);
+  v.setUint16(12, p.next, Endian.little);
+  v.setUint16(14, p.beyond, Endian.little);
+  buf.setRange(16, 24, mac8(sessionKey, Uint8List.sublistView(buf, 0, 16)));
+  return buf;
+}
+
+LayoutAck decodeLayoutAck(Uint8List buf, List<int> sessionKey) {
+  _checkHeader(buf, Msg.layoutAck, kLayoutAckLen);
+  if (!_verifyMac(sessionKey, buf, 16)) {
+    throw const ProtocolException('MAC verification failed');
+  }
+  final v = ByteData.sublistView(buf);
+  return LayoutAck(
+    fromPc: buf[3] & kLayoutFlagFromPc != 0,
+    sessionId: v.getUint32(4, Endian.little),
+    transferId: v.getUint32(8, Endian.little),
+    next: v.getUint16(12, Endian.little),
+    beyond: v.getUint16(14, Endian.little),
+  );
 }
 
 // --- SESSION -----------------------------------------------------------------

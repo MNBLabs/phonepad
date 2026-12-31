@@ -1,8 +1,8 @@
 /// What this build is allowed to do.
 ///
 /// PhonePad is free and the controller is not going behind a paywall. This
-/// exists so that if paid extras ever ship — themes, motion controls, deeper
-/// tuning — they arrive as one implementation of this interface rather than as
+/// exists so that if paid extras ever ship, such as themes for the on-screen
+/// controller, they arrive as one implementation of this interface rather than as
 /// `isPro` checks scattered through the screens.
 ///
 /// Connecting is never an entitlement. Wi-Fi, the phone's hotspot and USB
@@ -17,9 +17,6 @@
 library;
 
 enum Feature {
-  /// Motion aiming. Not implemented in any build yet; see ROADMAP.md.
-  gyro,
-
   /// Theming the on-screen controller beyond opacity.
   themes,
 }
@@ -39,7 +36,6 @@ class FreeEntitlements implements Entitlements {
   @override
   bool has(Feature feature) => switch (feature) {
         // Absent because it is unimplemented, not because it is withheld.
-        Feature.gyro => false,
         Feature.themes => false,
       };
 }

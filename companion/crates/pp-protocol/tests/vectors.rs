@@ -101,6 +101,8 @@ fn committed_vectors_still_match() {
                     rumble_small: c["rumbleSmall"].as_u64().unwrap() as u8,
                     accepted_pps: c["acceptedPps"].as_u64().unwrap() as u16,
                     loss_permille: c["lossPermille"].as_u64().unwrap() as u16,
+                    player: c["player"].as_u64().unwrap() as u8,
+                    features: c["features"].as_u64().unwrap() as u8,
                 };
                 let mut buf = [0u8; FEEDBACK_LEN];
                 encode_feedback(&p, &key32(c, "sessionKey"), &mut buf);
@@ -124,6 +126,33 @@ fn committed_vectors_still_match() {
                 let mut buf = [0u8; SESSION_RESP_LEN];
                 encode_session_resp(&p, &key32(c, "token"), &mut buf);
                 buf.to_vec()
+            }
+            "layoutPart" => {
+                let payload = unhex(c["payload"].as_str().unwrap());
+                let p = LayoutPart {
+                    from_pc: c["fromPc"].as_bool().unwrap(),
+                    session_id: c["sessionId"].as_u64().unwrap() as u32,
+                    transfer_id: c["transferId"].as_u64().unwrap() as u32,
+                    index: c["index"].as_u64().unwrap() as u16,
+                    count: c["count"].as_u64().unwrap() as u16,
+                    payload: &payload,
+                };
+                let buf = encode_layout_part(&p, &key32(c, "sessionKey"));
+                assert_eq!(
+                    decode_layout_part(&buf, &key32(c, "sessionKey")).unwrap(),
+                    p
+                );
+                buf
+            }
+            "layoutAck" => {
+                let p = LayoutAck {
+                    from_pc: c["fromPc"].as_bool().unwrap(),
+                    session_id: c["sessionId"].as_u64().unwrap() as u32,
+                    transfer_id: c["transferId"].as_u64().unwrap() as u32,
+                    next: c["next"].as_u64().unwrap() as u16,
+                    beyond: c["beyond"].as_u64().unwrap() as u16,
+                };
+                encode_layout_ack(&p, &key32(c, "sessionKey")).to_vec()
             }
             "control" => {
                 let p = ControlPacket {

@@ -34,6 +34,23 @@ jobs:
         working-directory: companion
         run: cargo fmt --all --check
 
+  companion-arm64:
+    name: Companion on Windows ARM64
+    # Built and tested on an ARM64 machine, not only cross-compiled: what is
+    # shipped to Snapdragon PCs should have run on one.
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: companion
+      - name: Test
+        working-directory: companion
+        run: cargo test --workspace --target aarch64-pc-windows-msvc
+
   app:
     name: App (Flutter)
     runs-on: ubuntu-latest
@@ -51,6 +68,19 @@ jobs:
       - name: Test
         working-directory: phone
         run: flutter test
+
+  game:
+    name: Game (One Bar Left)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Bots with a person's reflexes play every stage to the end.
+      - name: Test
+        working-directory: site
+        run: npm test
 
   protocol:
     name: Protocol vectors are current

@@ -1,7 +1,7 @@
 ---
 import Base from "../layouts/Base.astro";
 import Support from "../components/Support.astro";
-import { DOWNLOAD_APK, DOWNLOAD_COMPANION, DOWNLOAD_SUMS, RELEASES, VIGEM } from "../consts";
+import { DOWNLOAD_APK, DOWNLOAD_COMPANION, DOWNLOAD_COMPANION_ARM, DOWNLOAD_SUMS, RELEASES, VIGEM } from "../consts";
 ---
 
 <Base
@@ -49,7 +49,16 @@ import { DOWNLOAD_APK, DOWNLOAD_COMPANION, DOWNLOAD_SUMS, RELEASES, VIGEM } from
         Windows SmartScreen may warn about an unrecognised publisher the first
         time; the companion is not code-signed. Checksums for every file are in
         <a href={DOWNLOAD_SUMS} rel="noopener">SHA256SUMS.txt</a> on the
-        <a href={RELEASES} rel="noopener">release page</a>.
+        <a href={RELEASES} rel="noopener">release page</a>. On a PC with a
+        Snapdragon processor, use
+        <a href={DOWNLOAD_COMPANION_ARM} rel="noopener">the ARM64 companion</a>
+        instead.
+      </p>
+      <p class="small muted">
+        If Windows says <strong>Smart App Control</strong> blocked it, there is no
+        button to allow it: see
+        <a href="/troubleshooting/#smart-app-control">what that means</a> before
+        changing anything.
       </p>
       <p>
         Windows will ask whether to allow it through the firewall. Say
@@ -115,12 +124,15 @@ import { DOWNLOAD_APK, DOWNLOAD_COMPANION, DOWNLOAD_SUMS, RELEASES, VIGEM } from
         networks.
       </p>
 
-      <h2>5. Check Windows agrees</h2>
+      <h2>5. Check that everything works</h2>
       <p>
-        Press <kbd>Win</kbd>+<kbd>R</kbd>, type <code>joy.cpl</code>, press
-        Enter. You should see <em>Xbox 360 Controller for Windows</em>. Open its
-        properties and the buttons and axes should light up as you touch the
-        phone.
+        Open the companion's <strong>Test</strong> tab. It shows your phone's
+        controller and lights up each control as you press it, ticks it off, and
+        says whether Windows is telling games the same thing.
+      </p>
+      <p>
+        Or find out by playing: <a href="/play/">One Bar Left</a> is a free game
+        that uses all of it. Choose the <strong>Arcade</strong> layout for it.
       </p>
       <p>
         If that works, every XInput game on the machine will see the pad. There
@@ -128,6 +140,27 @@ import { DOWNLOAD_APK, DOWNLOAD_COMPANION, DOWNLOAD_SUMS, RELEASES, VIGEM } from
       </p>
 
       <hr />
+
+      <h2>Steering by tilting</h2>
+      <p>
+        On the phone, choose the <strong>Wheel</strong> layout. Tilt the phone
+        like a steering wheel; RT and LT are the pedals. If it pulls to one side,
+        hold the phone the way you play and press and hold <strong>Tilt</strong>
+        at the top. <a href="/phone-as-steering-wheel-for-pc/">More about steering</a>.
+      </p>
+
+      <h2>A second player</h2>
+      <p>
+        Pair another phone the same way: <em>Pair a phone</em> on the PC, then
+        tap the PC on that phone. Windows sees two controllers.
+      </p>
+
+      <h2>Starting with Windows</h2>
+      <p>
+        Tick <em>Start PhonePad when I sign in</em> on the companion's Home tab.
+        It starts minimised, from wherever the file is, so put it somewhere it
+        can stay first.
+      </p>
 
       <h2>Playing cloud games</h2>
       <p>

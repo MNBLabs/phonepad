@@ -107,35 +107,112 @@ fn main() {
     }
 
     // --- FEEDBACK ------------------------------------------------------------
-    let fb = FeedbackPacket {
-        session_id: 0x0102_0304,
-        echo_client_time_ms: 555_666,
-        rumble_large: 200,
-        rumble_small: 30,
-        accepted_pps: 250,
-        loss_permille: 7,
-    };
-    let mut fbuf = [0u8; FEEDBACK_LEN];
-    encode_feedback(&fb, &key, &mut fbuf);
-    cases.push(format!(
-        r#"    {{
-      "name": "feedback_basic",
+    // The first is what a 1.1 companion sends: both of the newer fields zero.
+    for (name, player, features) in [
+        ("feedback_basic", 0, 0),
+        ("feedback_player_two", 2, FEATURE_LAYOUTS),
+    ] {
+        let fb = FeedbackPacket {
+            session_id: 0x0102_0304,
+            echo_client_time_ms: 555_666,
+            rumble_large: 200,
+            rumble_small: 30,
+            accepted_pps: 250,
+            loss_permille: 7,
+            player,
+            features,
+        };
+        let mut fbuf = [0u8; FEEDBACK_LEN];
+        encode_feedback(&fb, &key, &mut fbuf);
+        cases.push(format!(
+            r#"    {{
+      "name": "{name}",
       "type": "feedback",
       "sessionKey": "{}",
       "sessionId": {},
       "echoClientTimeMs": {},
       "rumbleLarge": {}, "rumbleSmall": {},
       "acceptedPps": {}, "lossPermille": {},
+      "player": {}, "features": {},
+      "bytes": "{}"
+    }}"#,
+            hex(&key),
+            fb.session_id,
+            fb.echo_client_time_ms,
+            fb.rumble_large,
+            fb.rumble_small,
+            fb.accepted_pps,
+            fb.loss_permille,
+            fb.player,
+            fb.features,
+            hex(&fbuf)
+        ));
+    }
+
+    // --- LAYOUT --------------------------------------------------------------
+    for (name, from_pc, payload) in [
+        (
+            "layout_part_from_phone",
+            false,
+            &b"{\"op\":\"library\"}"[..],
+        ),
+        ("layout_part_from_pc", true, &b"{\"op\":\"preview\"}"[..]),
+    ] {
+        let p = LayoutPart {
+            from_pc,
+            session_id: 0x0102_0304,
+            transfer_id: 5,
+            index: 2,
+            count: 3,
+            payload,
+        };
+        cases.push(format!(
+            r#"    {{
+      "name": "{name}",
+      "type": "layoutPart",
+      "sessionKey": "{}",
+      "fromPc": {},
+      "sessionId": {},
+      "transferId": {},
+      "index": {}, "count": {},
+      "payload": "{}",
+      "bytes": "{}"
+    }}"#,
+            hex(&key),
+            p.from_pc,
+            p.session_id,
+            p.transfer_id,
+            p.index,
+            p.count,
+            hex(p.payload),
+            hex(&encode_layout_part(&p, &key))
+        ));
+    }
+    let ack = LayoutAck {
+        from_pc: true,
+        session_id: 0x0102_0304,
+        transfer_id: 5,
+        next: 1,
+        beyond: 0b101,
+    };
+    cases.push(format!(
+        r#"    {{
+      "name": "layout_ack",
+      "type": "layoutAck",
+      "sessionKey": "{}",
+      "fromPc": {},
+      "sessionId": {},
+      "transferId": {},
+      "next": {}, "beyond": {},
       "bytes": "{}"
     }}"#,
         hex(&key),
-        fb.session_id,
-        fb.echo_client_time_ms,
-        fb.rumble_large,
-        fb.rumble_small,
-        fb.accepted_pps,
-        fb.loss_permille,
-        hex(&fbuf)
+        ack.from_pc,
+        ack.session_id,
+        ack.transfer_id,
+        ack.next,
+        ack.beyond,
+        hex(&encode_layout_ack(&ack, &key))
     ));
 
     // --- SESSION -------------------------------------------------------------

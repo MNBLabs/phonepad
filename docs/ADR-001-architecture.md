@@ -97,6 +97,9 @@ Kotlin is used for what Dart genuinely cannot reach:
 - `setSystemGestureExclusionRects` (stops the back-swipe firing mid-game)
 - `VibratorManager` haptics
 - Wi-Fi link info (IPv4 + prefix) to compute the subnet broadcast address
+- The motion sensors (1.2). Their readings do cross the channel, up to 200 a second,
+  because there is nowhere else to read them; the packet they end up in still leaves
+  from Dart
 - Foreground service so Doze cannot kill an active session
 
 This decision is **measured at M4, not assumed**. `InputTransport` is an interface; if the

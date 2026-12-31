@@ -20,9 +20,12 @@ import '../app_controller.dart';
 import '../core/net/connection.dart';
 import '../core/protocol/packets.dart';
 import '../model/layout.dart';
+import '../model/motion.dart';
 import '../platform/phonepad_platform.dart';
 import 'controller_surface.dart';
 import 'diagnostics_screen.dart';
+import 'motion_driver.dart';
+import 'motion_panel.dart';
 import 'theme.dart';
 import 'touch_router.dart';
 
@@ -45,6 +48,15 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
   bool _busyControl = false;
   bool _wasConnected = true;
 
+  late final MotionDriver _motion;
+
+  /// The chip on the controller. Not saved: it is a pause, not a setting.
+  bool _motionOn = true;
+  bool _resumed = true;
+
+  /// The layout the geometry was last built from.
+  ControllerLayout? _drawn;
+
   @override
   void initState() {
     super.initState();
@@ -57,17 +69,56 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
       onLongPress: _onLongPress,
     );
 
+    _motion = MotionDriver(_router);
+    c.connection.motionContributing = () => _router.motionContributing;
     c.connection.addListener(_onConnectionChanged);
+    c.addListener(_onLayoutChanged);
     c.connection.onRumble = _onRumble;
     _enterGameMode();
     PhonePadPlatform.haptic(HapticKind.connect, _hapticAmplitude);
+    _updateMotion();
+  }
+
+  /// Motion runs only while the controller is being played: connected, in
+  /// front, not paused, and not switched off on the chip.
+  void _updateMotion() => _motion.update(
+        spec: c.playedLayout.motion,
+        centre: c.settings.steerCentre,
+        playing: c.connection.isConnected &&
+            _resumed &&
+            !_overlayVisible &&
+            _motionOn,
+      );
+
+  /// The PC changed the layout, or asked to see a different one.
+  void _onLayoutChanged() {
+    if (!mounted || identical(c.playedLayout, _drawn)) return;
+    _layOut();
+    setState(() {});
+  }
+
+  void _layOut() {
+    if (_viewport == Size.zero) return;
+    final layout = _drawn = c.playedLayout;
+    _router.updateGeometry(
+      resolveGeometry(
+        layout.forOrientation(isLandscape: _wasLandscape),
+        _viewport.width,
+        _viewport.height,
+      ),
+    );
+    _updateMotion();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     c.connection.removeListener(_onConnectionChanged);
+    c.removeListener(_onLayoutChanged);
     c.connection.onRumble = null;
+    c.connection.motionContributing = null;
+    _motion.dispose();
+    c.endPreview(notify: false);
     // Leaving with the motor running would keep the phone buzzing on a screen
     // that is no longer a controller.
     PhonePadPlatform.rumble(0, 0);
@@ -151,6 +202,7 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
       _router.resync();
     }
     _wasConnected = connected;
+    _updateMotion();
     setState(() {});
   }
 
@@ -158,7 +210,9 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Backgrounding, a call, the power button: any of these can swallow the
     // pointer-up events, so release everything rather than trust them to come.
-    if (state != AppLifecycleState.resumed) {
+    _resumed = state == AppLifecycleState.resumed;
+    _updateMotion();
+    if (!_resumed) {
       _router.releaseAll();
       PhonePadPlatform.rumble(0, 0);
     } else {
@@ -190,13 +244,9 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
                 _viewport = size;
                 _wasLandscape = isLandscape;
                 WidgetsBinding.instance.addPostFrameCallback((_) {
-                  _router.updateGeometry(
-                    resolveGeometry(
-                      c.activeLayout.forOrientation(isLandscape: isLandscape),
-                      size.width,
-                      size.height,
-                    ),
-                  );
+                  if (!mounted) return;
+                  _layOut();
+                  c.setViewport(size);
                 });
               }
 
@@ -212,6 +262,25 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
                     left: 10,
                     child: _StatusPill(connection: conn),
                   ),
+
+                  if (c.playedLayout.motion.mode != MotionMode.off)
+                    Positioned(
+                      top: 0,
+                      right: 46,
+                      child: MotionChip(
+                        mode: c.playedLayout.motion.mode,
+                        on: _motionOn,
+                        shown: _motion.shown,
+                        onTap: () {
+                          setState(() => _motionOn = !_motionOn);
+                          _updateMotion();
+                        },
+                        onLongPress:
+                            c.playedLayout.motion.mode.steers
+                                ? _centreHere
+                                : null,
+                      ),
+                    ),
 
                   Positioned(
                     top: 0,
@@ -235,8 +304,70 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
   void _openMenu() {
     // The overlay covers the controls, so anything held would otherwise stay
     // held for as long as the menu is open.
-    _router.releaseAll();
     setState(() => _overlayVisible = true);
+    _updateMotion();
+    _router.releaseAll();
+  }
+
+  void _closeMenu() {
+    setState(() => _overlayVisible = false);
+    _updateMotion();
+  }
+
+  /// The same without a pause, for the hands that are already in position.
+  void _centreHere() {
+    if (_router.motion.tilt == null) return;
+    _router.motion.setCentre();
+    final centre = _router.motion.centre;
+    PhonePadPlatform.haptic(HapticKind.connect, _hapticAmplitude);
+    unawaited(c.updateSettings((s) => s.steerCentre = centre));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('This is straight ahead now.'),
+        duration: Duration(seconds: 1),
+      ),
+    );
+  }
+
+  /// Centre on the way the phone is held at this moment. The sensors stop while
+  /// the menu is open, so listen just long enough for one reading.
+  Future<void> _setCentre() async {
+    final messenger = ScaffoldMessenger.of(context);
+    final probe = MotionInput();
+    try {
+      probe.onSample(
+        await PhonePadPlatform.motionSamples(gyro: false)
+            .first
+            .timeout(const Duration(seconds: 1)),
+      );
+    } catch (_) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('The motion sensor did not answer.')),
+      );
+      return;
+    }
+    probe.setCentre();
+    await c.updateSettings((s) => s.steerCentre = probe.centre);
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          'Centre set to ${probe.centre.round()}° from level.',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
+  /// Motion settings belong to the layout, so changing them saves it.
+  void _onMotionChanged({required bool done}) {
+    if (!done) return;
+    // Only the motion. What is on screen may be somebody's unsaved edit on the
+    // PC, and pausing to change the steering must not save that for them.
+    final played = c.playedLayout;
+    final kept = c.layoutById(played.id);
+    if (kept == null) return;
+    kept.motion = played.motion.copy();
+    unawaited(c.saveLayout(kept));
   }
 
   Future<void> _runControl(ControlCommand command, String done) async {
@@ -254,7 +385,7 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
     final conn = c.connection;
     return Positioned.fill(
       child: GestureDetector(
-        onTap: () => setState(() => _overlayVisible = false),
+        onTap: _closeMenu,
         child: ColoredBox(
           color: kNight.withValues(alpha: 0.82),
           child: Center(
@@ -279,6 +410,8 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           StatRow('PC', conn.connectedPc?.hostname ?? 'none'),
+                          if (conn.player > 0)
+                            StatRow('Player', '${conn.player}'),
                           StatRow(
                             'Round trip',
                             conn.rttUs == 0
@@ -296,10 +429,22 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
 
                           const SizedBox(height: 14),
                           FilledButton.icon(
-                            onPressed: () =>
-                                setState(() => _overlayVisible = false),
+                            onPressed: _closeMenu,
                             icon: const Icon(Icons.play_arrow),
                             label: const Text('Resume'),
+                          ),
+
+                          const Divider(height: 28),
+                          const Align(
+                            alignment: Alignment.centerLeft,
+                            child: SectionLabel('Motion'),
+                          ),
+                          const SizedBox(height: 10),
+                          MotionPanel(
+                            key: ValueKey(c.playedLayout.id),
+                            spec: c.playedLayout.motion,
+                            onChanged: _onMotionChanged,
+                            onSetCentre: _setCentre,
                           ),
 
                           const Divider(height: 28),
@@ -371,7 +516,7 @@ class _PlayScreenState extends State<PlayScreen> with WidgetsBindingObserver {
                           const SizedBox(height: 8),
                           OutlinedButton.icon(
                             onPressed: () {
-                              setState(() => _overlayVisible = false);
+                              _closeMenu();
                               Navigator.of(context).push(
                                 MaterialPageRoute(
                                   builder: (_) =>
@@ -412,9 +557,13 @@ class _StatusPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final (text, colour) = switch (connection.phase) {
       ConnectionPhase.connected => (
-        connection.rttUs == 0
-            ? 'connected'
-            : '${(connection.rttUs / 1000).toStringAsFixed(1)} ms',
+        [
+          // Player 1 on their own does not need telling.
+          if (connection.player > 1) 'P${connection.player}',
+          connection.rttUs == 0
+              ? 'connected'
+              : '${(connection.rttUs / 1000).toStringAsFixed(1)} ms',
+        ].join('  '),
         kNightGood,
       ),
       ConnectionPhase.reconnecting => ('reconnecting', kNightWarn),
