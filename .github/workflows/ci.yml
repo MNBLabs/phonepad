@@ -59,6 +59,9 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
+          # The version this was built and tested with. Left to float, a new
+          # Flutter can refuse to build a release that passed the day before.
+          flutter-version: 3.44.4
       - name: Dependencies
         working-directory: phone
         run: flutter pub get

@@ -159,7 +159,8 @@ impl FakePhone {
     /// datagram is the reply it wanted. The fake phone does the same.
     fn round_trip(&self, to: SocketAddr, payload: &[u8], want: u8) -> Option<Vec<u8>> {
         self.sock.send_to(payload, to).ok()?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let patience = self.sock.read_timeout().unwrap().unwrap_or_default();
+        let deadline = Instant::now() + patience.max(Duration::from_secs(2));
         let mut buf = [0u8; 512];
         while Instant::now() < deadline {
             let (n, _) = self.sock.recv_from(&mut buf).ok()?;
@@ -219,6 +220,11 @@ impl FakePhone {
         client_confirm: [u8; 32],
         nonce: [u8; 16],
     ) -> PairStatus {
+        // The PC writes the new phone to disk before it answers, and a busy disk
+        // can take its time.
+        self.sock
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
         let raw = self
             .round_trip(
                 to,
@@ -230,6 +236,9 @@ impl FakePhone {
                 msg::PAIR_RESULT,
             )
             .expect("no pair result");
+        self.sock
+            .set_read_timeout(Some(Duration::from_millis(1500)))
+            .unwrap();
         decode_pair_result(&raw).expect("malformed pair result")
     }
 
@@ -277,8 +286,7 @@ impl FakePhone {
         let mut out = [0u8; SESSION_REQ_LEN];
         encode_session_req(&req, &token, &mut out);
 
-        // Asked again if nothing comes back, as the app does. Datagrams do get
-        // lost, on loopback too when the machine is busy.
+        // Asked again if nothing comes back, as the app does.
         self.sock
             .set_read_timeout(Some(Duration::from_millis(400)))
             .unwrap();
@@ -714,7 +722,10 @@ fn a_phone_replaces_only_its_own_session_and_keeps_its_place() {
         !h.core().shared.stats.snapshot().connected
     });
     assert_eq!(two.open_session(h.input), SessionStatus::Ok);
-    assert!(h.core().shared.player(1).connected);
+    // The phone is answered a moment before the window is told.
+    h.wait_for("player 2 to be back", Duration::from_secs(1), || {
+        h.core().shared.player(1).connected
+    });
     assert!(!h.core().shared.player(0).connected);
 }
 
@@ -907,11 +918,8 @@ fn only_the_newest_preview_is_sent_but_a_save_never_overtakes_or_vanishes() {
         })
     };
     send("first", true);
-    std::thread::sleep(Duration::from_millis(60)); // now in flight
-    send("stale", true);
-    send("latest", true);
-    send("save", false);
 
+    let mut queued = false;
     let mut got = Vec::new();
     let mut inc = transfer::Incoming::default();
     let mut buf = [0u8; 1500];
@@ -928,6 +936,13 @@ fn only_the_newest_preview_is_sent_but_a_save_never_overtakes_or_vanishes() {
         let Ok(p) = decode_layout_part(&buf[..n], &phone.session_key) else {
             continue;
         };
+        // The first is on its way and not yet acknowledged, so all of these
+        // have to wait behind it.
+        if !std::mem::replace(&mut queued, true) {
+            send("stale", true);
+            send("latest", true);
+            send("save", false);
+        }
         let (next, beyond) = match inc.on_part(p.transfer_id, p.index, p.count, p.payload) {
             transfer::Received::Ignored => continue,
             transfer::Received::Ack(n, b) => (n, b),

@@ -49,6 +49,9 @@ still work together; phones stay paired, and your layouts are kept.
 - Re-attaching from one phone leaves the other player alone.
 
 ### Fixed
+- The companion could now and then miss what a phone sent it, for up to a couple of
+  seconds, because of how it waited for packets on Windows. That was one cause of
+  "The PC did not answer" with nothing wrong, and it was in every version so far.
 - If you had edited the Standard layout without ever choosing a layout, the app
   opened on Racing the next time.
 

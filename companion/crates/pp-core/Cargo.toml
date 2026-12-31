@@ -11,6 +11,7 @@ pp-protocol = { path = "../pp-protocol" }
 vigem-client.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
+    "Win32_Networking_WinSock",
     "Win32_System_Diagnostics_ToolHelp",
 ] }
 serde = { version = "1", features = ["derive"] }

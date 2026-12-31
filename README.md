@@ -231,7 +231,7 @@ is in [`docs/ADR-001-architecture.md`](docs/ADR-001-architecture.md).
 
 ```powershell
 cd companion
-cargo test --workspace          # 135 tests
+cargo test --workspace          # 138 tests
 cargo build --release --workspace
 
 cd ..\phone
